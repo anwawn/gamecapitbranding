@@ -286,6 +286,19 @@ function renderBrandTab() {
     <hr style="border:none;border-top:1px solid rgba(255,255,255,0.1);" />
 
     <div>
+      <h2 class="section-heading">Koneksi Realtime Anti-Delay (Firebase RTDB) — Rekomendasi!</h2>
+      <p class="section-sub">Menghilangkan delay kontroler hingga <strong>~50–120 ms</strong> di semua operator 4G/5G &amp; Wi-Fi berbeda. Google Sheets tetap jadi database resmi untuk voucher, stok hadiah, &amp; win rate.</p>
+    </div>
+
+    <div class="field">
+      <label>Firebase Realtime Database URL</label>
+      <input class="input mono" id="cfgFirebaseUrl" placeholder="https://nama-project-default-rtdb.asia-southeast1.firebasedatabase.app" value="${escapeHtml(state.config.firebase_rtdb_url || DEFAULT_CONFIG.firebase_rtdb_url || '')}" />
+      <span style="font-size:0.75rem;color:var(--text-muted);">Kosongkan bila tidak dipakai. Setelah diisi, klik <strong>Simpan Konfigurasi</strong> di kanan atas — TV &amp; HP otomatis aktif tanpa upload ulang GitHub.</span>
+    </div>
+
+    <hr style="border:none;border-top:1px solid rgba(255,255,255,0.1);" />
+
+    <div>
       <h2 class="section-heading">Koneksi Google Apps Script (GAS) Web App</h2>
       <p class="section-sub">Opsional. Kosongkan untuk memakai Local LAN Relay / demo browser. Isi URL <code class="mono">https://script.google.com/macros/s/.../exec</code> untuk produksi Google Sheets.</p>
     </div>
@@ -374,6 +387,7 @@ function renderBrandTab() {
   document.getElementById('cfgAutoReset')?.addEventListener('change', (e) => { state.config.gameplay.result_auto_reset_sec = Math.max(10, Number(e.target.value) || 25); });
   document.getElementById('cfgShowStock')?.addEventListener('change', (e) => { state.config.gameplay.show_prize_stock_on_booth = e.target.checked; });
   document.getElementById('cfgSound')?.addEventListener('change', (e) => { state.config.gameplay.sound_enabled = e.target.checked; });
+  document.getElementById('cfgFirebaseUrl')?.addEventListener('input', (e) => { state.config.firebase_rtdb_url = e.target.value.trim().replace(/\/+$/, ''); });
 
   document.getElementById('applyGasBtn')?.addEventListener('click', () => {
     const url = document.getElementById('gasUrlInput').value.trim();

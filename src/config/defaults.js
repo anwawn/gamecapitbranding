@@ -181,6 +181,7 @@ export const DEFAULT_CONFIG = {
   idle_cta: 'Scan QR dari HP kamu untuk mulai bermain!',
   win_message: 'Selamat! Tunjukkan layar ini ke kru booth untuk klaim hadiah.',
   lose_message: 'Hampir dapat! Terima kasih sudah bermain — coba lagi lain waktu.',
+  firebase_rtdb_url: 'https://claw-booth-default-rtdb.asia-southeast1.firebasedatabase.app',
   preset_id: 'cyber_glass',
   tokens: { ...THEME_PRESETS.cyber_glass.tokens },
   gameplay: {

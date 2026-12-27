@@ -13,6 +13,7 @@ import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
 import { enableAutoFullscreen, requestAppFullscreen } from '../services/fullscreen.js';
 import { ControllerRealtimeClient } from '../services/realtimeLink.js';
+import { FirebaseControllerClient, normalizeRtdbUrl } from '../services/firebaseRealtime.js';
 import { escapeHtml, formatTimer } from '../utils/format.js';
 
 const el = {
@@ -66,6 +67,31 @@ let state = {
 
 const DIR_LABELS = { NONE: 'STANDBY', UP: 'MAJU ▲', DOWN: 'MUNDUR ▼', LEFT: 'KIRI ◀', RIGHT: 'KANAN ▶' };
 
+function updateLinkBadge(label, color) {
+  if (!state.dropSent && state.currentDir === 'NONE') {
+    el.ctrlDirLabel.textContent = label;
+    el.ctrlDirLabel.style.color = color;
+  }
+}
+
+const firebaseCtrl = new FirebaseControllerClient({
+  onResult: (data) => {
+    showResult({
+      result_status: data.won ? 'win' : 'lose',
+      result_prize_name: data.prize?.name || '',
+      result_prize_image: data.prize?.image_url || '',
+      result_prize_tier: data.prize?.value_tier || 0,
+    });
+  },
+  onStatus: (status, rttMs) => {
+    if (status === 'connected') {
+      updateLinkBadge(rttMs ? `FAST • ${rttMs}ms` : 'FAST LIVE', '#34D399');
+    } else if (status === 'error') {
+      updateLinkBadge('SYNC MODE', 'var(--primary)');
+    }
+  },
+});
+
 const realtimeClient = new ControllerRealtimeClient({
   onMessage: (msg) => {
     if (msg && msg.type === 'result' && msg.session_id === state.sessionId) {
@@ -78,20 +104,34 @@ const realtimeClient = new ControllerRealtimeClient({
     }
   },
   onStatus: (status, rttMs) => {
-    if (!state.dropSent && state.currentDir === 'NONE') {
-      if (status === 'connected') {
-        el.ctrlDirLabel.textContent = rttMs ? `LIVE • ${rttMs}ms` : 'LIVE P2P';
-        el.ctrlDirLabel.style.color = '#34D399';
-      } else if (status === 'connecting') {
-        el.ctrlDirLabel.textContent = 'CONNECTING...';
-        el.ctrlDirLabel.style.color = '#FBBF24';
-      } else {
-        el.ctrlDirLabel.textContent = 'SYNC MODE';
-        el.ctrlDirLabel.style.color = 'var(--primary)';
-      }
+    if (firebaseCtrl.isConnected()) return;
+    if (status === 'connected') {
+      updateLinkBadge(rttMs ? `LIVE • ${rttMs}ms` : 'LIVE P2P', '#34D399');
+    } else if (status === 'connecting') {
+      updateLinkBadge('CONNECTING...', '#FBBF24');
+    } else {
+      updateLinkBadge('STEP MODE', 'var(--primary)');
     }
   },
 });
+
+function getActiveFastLink() {
+  if (firebaseCtrl.isConnected()) return { kind: 'firebase', client: firebaseCtrl };
+  if (realtimeClient.isConnected()) return { kind: 'p2p', client: realtimeClient };
+  return null;
+}
+
+function connectFastLink(sessionId) {
+  const rawUrl = state.config?.firebase_rtdb_url || DEFAULT_CONFIG.firebase_rtdb_url || '';
+  const rtdbUrl = normalizeRtdbUrl(rawUrl);
+  if (rtdbUrl) {
+    realtimeClient.close();
+    firebaseCtrl.connect(rtdbUrl, sessionId);
+  } else {
+    firebaseCtrl.close();
+    realtimeClient.connect(sessionId);
+  }
+}
 
 // Serialized input queue for fallback GAS mode when WebRTC is unavailable
 let inputBusy = false;
@@ -248,23 +288,35 @@ function sendDirection(dir) {
   state.currentDir = clean;
   stopHoldBeat();
 
-  el.ctrlDirLabel.textContent = clean === 'NONE'
-    ? (realtimeClient.isConnected() ? (realtimeClient.rttMs ? `LIVE • ${realtimeClient.rttMs}ms` : 'LIVE P2P') : 'STEP MODE')
-    : (DIR_LABELS[clean] || 'STANDBY');
-  el.ctrlDirLabel.style.color = clean === 'NONE' && realtimeClient.isConnected() ? '#34D399' : 'var(--primary)';
+  const fast = getActiveFastLink();
+  if (clean === 'NONE') {
+    if (fast) {
+      const rtt = fast.client.rttMs;
+      const prefix = fast.kind === 'firebase' ? 'FAST' : 'LIVE';
+      el.ctrlDirLabel.textContent = rtt ? `${prefix} • ${rtt}ms` : `${prefix} ON`;
+      el.ctrlDirLabel.style.color = '#34D399';
+    } else {
+      el.ctrlDirLabel.textContent = 'STEP MODE';
+      el.ctrlDirLabel.style.color = 'var(--primary)';
+    }
+  } else {
+    el.ctrlDirLabel.textContent = DIR_LABELS[clean] || 'STANDBY';
+    el.ctrlDirLabel.style.color = 'var(--primary)';
+  }
   document.querySelectorAll('.dpad-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.dir === clean);
   });
 
   if (clean !== 'NONE') navigator.vibrate?.(12);
 
-  if (realtimeClient.isConnected()) {
-    // Fast WebRTC P2P: instant movement + 180ms keepalive heartbeat while button is held
-    realtimeClient.sendControl(clean, false);
+  if (fast) {
+    // Ultra-fast Firebase RTDB (~50-120ms) or WebRTC P2P (~25-60ms) + 180ms hold watchdog heartbeat
+    fast.client.sendControl(clean, false);
     if (clean !== 'NONE') {
       holdBeatTimer = setInterval(() => {
-        if (state.phase === 'PLAYING' && !state.dropSent && state.currentDir === clean && realtimeClient.isConnected()) {
-          realtimeClient.sendControl(clean, false);
+        const cur = getActiveFastLink();
+        if (state.phase === 'PLAYING' && !state.dropSent && state.currentDir === clean && cur) {
+          cur.client.sendControl(clean, false);
         } else {
           stopHoldBeat();
         }
@@ -293,8 +345,9 @@ function triggerDrop() {
   soundFx.unlock();
   soundFx.drop();
 
-  // Send DROP instantly over WebRTC AND record durably in GAS/Sheets as backup
-  realtimeClient.sendControl('NONE', true);
+  // Send DROP instantly over Firebase RTDB / WebRTC AND record durably in GAS/Sheets as backup
+  const fast = getActiveFastLink();
+  if (fast) fast.client.sendControl('NONE', true);
   pendingDir = 'NONE';
   pendingDrop = true;
   showToast('Capit diturunkan! Lihat layar booth...', 'success');
@@ -334,6 +387,7 @@ async function handleExitGame() {
   } catch {
     // Still lock local view
   }
+  firebaseCtrl.close();
   realtimeClient.close();
   clearActiveSession();
   el.usedVoucherLabel.textContent = code || '—';
@@ -468,7 +522,7 @@ el.joinForm.addEventListener('submit', async (e) => {
     startTimer(state.durationSec, state.startedAt);
     soundFx.unlock();
     soundFx.pair();
-    realtimeClient.connect(sessionId);
+    connectFastLink(sessionId);
     poller.start(false);
 
     // Opportunistic fullscreen & landscape lock (never blocks user if unsupported)
@@ -545,7 +599,7 @@ document.addEventListener('touchmove', (e) => {
         } else {
           setPhase('PLAYING');
           startTimer(state.durationSec, state.startedAt);
-          realtimeClient.connect(saved.sessionId);
+          connectFastLink(saved.sessionId);
         }
         poller.start(false);
       } else {

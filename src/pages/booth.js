@@ -13,6 +13,7 @@ import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
 import { enableAutoFullscreen, requestAppFullscreen } from '../services/fullscreen.js';
 import { BoothRealtimeHost } from '../services/realtimeLink.js';
+import { FirebaseBoothStream, normalizeRtdbUrl } from '../services/firebaseRealtime.js';
 import { ClawCanvasEngine } from '../components/clawCanvas.js';
 import { renderQRSvg } from '../utils/qrcode.js';
 import { escapeHtml, formatTimer, tierColor } from '../utils/format.js';
@@ -62,30 +63,55 @@ let appState = {
 
 const DIR_LABELS = { NONE: 'STANDBY', UP: 'MAJU ▲', DOWN: 'MUNDUR ▼', LEFT: 'KIRI ◀', RIGHT: 'KANAN ▶' };
 
+function handleLiveControl(msg) {
+  if (!msg || appState.uiState !== 'PLAYING') return;
+  appState.lastP2pInputAt = Date.now();
+  const dir = String(msg.dir ?? msg.dpad_dir ?? 'NONE').toUpperCase();
+  const isDrop = msg.drop === true || msg.drop_requested === true;
+  if (isDrop && appState.dropTriggeredForSession !== appState.sessionId) {
+    el.activeDirLabel.textContent = 'DROP!';
+    engine.setDpadDirection('NONE');
+    triggerDropSequence();
+    return;
+  }
+  if (msg.mode === 'step' && dir !== 'NONE') {
+    el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STEP';
+    engine.nudgeStep(dir, 0.085, 0.075);
+    return;
+  }
+  el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STANDBY';
+  engine.setDpadDirection(dir);
+}
+
+const firebaseStream = new FirebaseBoothStream({
+  onControl: (data) => handleLiveControl(data),
+  onStatus: () => {},
+});
+
 const realtimeHost = new BoothRealtimeHost({
   onControl: (msg) => {
     if (!msg || String(msg.session_id || '').toUpperCase() !== appState.sessionId) return;
-    if (appState.uiState !== 'PLAYING') return;
-    appState.lastP2pInputAt = Date.now();
-    const dir = String(msg.dpad_dir || 'NONE').toUpperCase();
-    if (msg.drop_requested === true && appState.dropTriggeredForSession !== appState.sessionId) {
-      el.activeDirLabel.textContent = 'DROP!';
-      engine.setDpadDirection('NONE');
-      triggerDropSequence();
-      return;
-    }
-    if (msg.mode === 'step' && dir !== 'NONE') {
-      el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STEP';
-      engine.nudgeStep(dir, 0.085, 0.075);
-      return;
-    }
-    el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STANDBY';
-    engine.setDpadDirection(dir);
+    if (firebaseStream.isConnected()) return;
+    handleLiveControl(msg);
   },
-  onStatus: () => {
-    // Silent operation on TV display
-  },
+  onStatus: () => {},
 });
+
+function isAnyFastLinkActive() {
+  return firebaseStream.isConnected() || realtimeHost.isConnected();
+}
+
+function openLiveStreams(sessionId) {
+  const rawUrl = appState.config?.firebase_rtdb_url || DEFAULT_CONFIG.firebase_rtdb_url || '';
+  const rtdbUrl = normalizeRtdbUrl(rawUrl);
+  if (rtdbUrl) {
+    firebaseStream.open(rtdbUrl, sessionId);
+    realtimeHost.close();
+  } else {
+    firebaseStream.close();
+    realtimeHost.openForSession(sessionId);
+  }
+}
 
 const engine = new ClawCanvasEngine(el.canvas, {
   onResolveNeeded: async (dropMeta = {}) => {
@@ -146,6 +172,9 @@ function updateBrandUI(config, prizes) {
 
   soundFx.setEnabled(appState.config.gameplay?.sound_enabled !== false);
   engine.updateConfig(appState.config, appState.prizes);
+  if (appState.sessionId) {
+    openLiveStreams(appState.sessionId);
+  }
 }
 
 function buildPlayUrl(sessionId) {
@@ -216,7 +245,7 @@ function enterIdleState(sessionId) {
   el.playingHud.classList.add('hidden');
   el.resultOverlay.classList.add('hidden');
   renderQrCode(sessionId);
-  realtimeHost.openForSession(sessionId);
+  openLiveStreams(sessionId);
 }
 
 function enterPlayingState(session) {
@@ -232,7 +261,7 @@ function enterPlayingState(session) {
     soundFx.unlock();
     soundFx.pair();
     engine.setMode('PLAYING');
-    realtimeHost.openForSession(session.session_id);
+    openLiveStreams(session.session_id);
     const dur = session.duration_sec || appState.config.gameplay?.session_duration_sec || 45;
     startPlayingTimer(dur, session.started_at || session.updated_at);
   }
@@ -242,9 +271,9 @@ function enterPlayingState(session) {
   el.playingHud.classList.remove('hidden');
   el.activePlayerName.textContent = session.player_name || 'Pemain';
 
-  // When WebRTC P2P is connected, ignore stale GAS direction polls completely.
+  // When Firebase RTDB or WebRTC P2P is connected, ignore stale GAS direction polls completely.
   // In GAS fallback mode, apply each new update as EXACTLY ONE crisp bounded step (zero edge-to-edge runaway!)
-  if (!realtimeHost.isConnected()) {
+  if (!isAnyFastLinkActive()) {
     const stamp = `${session.updated_at || ''}:${session.dpad_dir || 'NONE'}`;
     if (stamp !== appState.lastGasInputStamp) {
       appState.lastGasInputStamp = stamp;
@@ -300,7 +329,8 @@ function showResultScreen(res) {
   }
 
   el.resultOverlay.classList.remove('hidden');
-  // Instant result push to player phone via WebRTC (zero GAS wait!)
+  // Instant result push to player phone via Firebase RTDB or WebRTC (zero GAS wait!)
+  firebaseStream.publishResult(won, won ? res.prize : null);
   realtimeHost.sendToController({
     type: 'result',
     session_id: appState.sessionId,
@@ -406,8 +436,8 @@ const poller = new AdaptivePoller(
   pollState,
   () => {
     if (appState.uiState === 'PLAYING' || appState.uiState === 'SEQUENCE') {
-      // If P2P WebRTC is live, GAS only needs a relaxed safety check
-      return realtimeHost.isConnected() ? 1800 : 750;
+      // If Firebase RTDB or P2P WebRTC is live, GAS only needs a relaxed safety check
+      return isAnyFastLinkActive() ? 2200 : 750;
     }
     return 1400;
   }
