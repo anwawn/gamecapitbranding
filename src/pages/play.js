@@ -12,6 +12,7 @@ import { applyTheme, showToast } from '../services/themeEngine.js';
 import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
 import { enableAutoFullscreen, requestAppFullscreen } from '../services/fullscreen.js';
+import { ControllerRealtimeClient } from '../services/realtimeLink.js';
 import { escapeHtml, formatTimer } from '../utils/format.js';
 
 const el = {
@@ -63,7 +64,36 @@ let state = {
   durationSec: 45,
 };
 
-// Serialized input queue so rapid press/release over 4G/5G/GAS always delivers latest state
+const DIR_LABELS = { NONE: 'STANDBY', UP: 'MAJU ▲', DOWN: 'MUNDUR ▼', LEFT: 'KIRI ◀', RIGHT: 'KANAN ▶' };
+
+const realtimeClient = new ControllerRealtimeClient({
+  onMessage: (msg) => {
+    if (msg && msg.type === 'result' && msg.session_id === state.sessionId) {
+      showResult({
+        result_status: msg.won ? 'win' : 'lose',
+        result_prize_name: msg.prize?.name || '',
+        result_prize_image: msg.prize?.image_url || '',
+        result_prize_tier: msg.prize?.value_tier || 0,
+      });
+    }
+  },
+  onStatus: (status, rttMs) => {
+    if (!state.dropSent && state.currentDir === 'NONE') {
+      if (status === 'connected') {
+        el.ctrlDirLabel.textContent = rttMs ? `LIVE • ${rttMs}ms` : 'LIVE P2P';
+        el.ctrlDirLabel.style.color = '#34D399';
+      } else if (status === 'connecting') {
+        el.ctrlDirLabel.textContent = 'CONNECTING...';
+        el.ctrlDirLabel.style.color = '#FBBF24';
+      } else {
+        el.ctrlDirLabel.textContent = 'SYNC MODE';
+        el.ctrlDirLabel.style.color = 'var(--primary)';
+      }
+    }
+  },
+});
+
+// Serialized input queue for fallback GAS mode when WebRTC is unavailable
 let inputBusy = false;
 let pendingDir = null;
 let pendingDrop = false;
@@ -208,15 +238,22 @@ function sendDirection(dir) {
   if (clean === state.currentDir) return;
   state.currentDir = clean;
 
-  const labels = { NONE: 'STANDBY', UP: 'MAJU ▲', DOWN: 'MUNDUR ▼', LEFT: 'KIRI ◀', RIGHT: 'KANAN ▶' };
-  el.ctrlDirLabel.textContent = labels[clean] || 'STANDBY';
+  el.ctrlDirLabel.textContent = clean === 'NONE'
+    ? (realtimeClient.isConnected() ? (realtimeClient.rttMs ? `LIVE • ${realtimeClient.rttMs}ms` : 'LIVE P2P') : 'STANDBY')
+    : (DIR_LABELS[clean] || 'STANDBY');
+  el.ctrlDirLabel.style.color = clean === 'NONE' && realtimeClient.isConnected() ? '#34D399' : 'var(--primary)';
   document.querySelectorAll('.dpad-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.dir === clean);
   });
 
   if (clean !== 'NONE') navigator.vibrate?.(12);
-  pendingDir = clean;
-  flushInputQueue();
+
+  // Instant WebRTC P2P path (~30ms)! Only fall back to GAS HTTP if WebRTC is not connected.
+  const sentP2p = realtimeClient.sendControl(clean, false);
+  if (!sentP2p) {
+    pendingDir = clean;
+    flushInputQueue();
+  }
 }
 
 function triggerDrop() {
@@ -224,12 +261,15 @@ function triggerDrop() {
   state.dropSent = true;
   state.currentDir = 'NONE';
   el.ctrlDirLabel.textContent = 'DROP!';
+  el.ctrlDirLabel.style.color = 'var(--accent)';
   el.dropBtn.classList.add('pressed');
   setControlsDisabled(true);
   navigator.vibrate?.([40, 30, 60]);
   soundFx.unlock();
   soundFx.drop();
 
+  // Send DROP instantly over WebRTC AND record durably in GAS/Sheets as backup
+  realtimeClient.sendControl('NONE', true);
   pendingDir = 'NONE';
   pendingDrop = true;
   showToast('Capit diturunkan! Lihat layar booth...', 'success');
@@ -268,6 +308,7 @@ async function handleExitGame() {
   } catch {
     // Still lock local view
   }
+  realtimeClient.close();
   clearActiveSession();
   el.usedVoucherLabel.textContent = code || '—';
   setPhase('EXITED');
@@ -309,17 +350,23 @@ function bindDpadControls() {
     const onDown = (e) => {
       e.preventDefault();
       soundFx.unlock();
-      try { btn.setPointerCapture?.(e.pointerId); } catch {}
       sendDirection(dir);
     };
     const onUp = (e) => {
       e.preventDefault();
       if (state.currentDir === dir) sendDirection('NONE');
     };
-    btn.addEventListener('pointerdown', onDown, { passive: false });
-    btn.addEventListener('pointerup', onUp, { passive: false });
-    btn.addEventListener('pointercancel', onUp, { passive: false });
-    btn.addEventListener('lostpointercapture', onUp);
+    // Use touch events directly on mobile + mouse events on desktop (zero pointer-capture drops!)
+    btn.addEventListener('touchstart', onDown, { passive: false });
+    btn.addEventListener('touchend', onUp, { passive: false });
+    btn.addEventListener('touchcancel', onUp, { passive: false });
+    btn.addEventListener('mousedown', (e) => {
+      if (e.button === 0) onDown(e);
+    });
+    btn.addEventListener('mouseup', onUp);
+    btn.addEventListener('mouseleave', () => {
+      if (state.currentDir === dir) sendDirection('NONE');
+    });
   });
 
   window.addEventListener('keydown', (e) => {
@@ -339,15 +386,25 @@ function bindDpadControls() {
     }
   });
 
-  el.dropBtn.addEventListener('pointerdown', (e) => {
+  const onDrop = (e) => {
     e.preventDefault();
     triggerDrop();
-  }, { passive: false });
+  };
+  el.dropBtn.addEventListener('touchstart', onDrop, { passive: false });
+  el.dropBtn.addEventListener('mousedown', (e) => {
+    if (e.button === 0) onDrop(e);
+  });
 }
+
+el.joinSubmitBtn.addEventListener('click', () => {
+  // Trusted click gesture on Chrome Android immediately locks true fullscreen
+  requestAppFullscreen();
+});
 
 el.joinForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   showError('');
+  requestAppFullscreen();
   const sessionId = el.sessionInput.value.trim().toUpperCase();
   const playerName = el.playerNameInput.value.trim();
   const voucherCode = el.voucherInput.value.trim().toUpperCase();
@@ -385,6 +442,7 @@ el.joinForm.addEventListener('submit', async (e) => {
     startTimer(state.durationSec, state.startedAt);
     soundFx.unlock();
     soundFx.pair();
+    realtimeClient.connect(sessionId);
     poller.start(false);
 
     // Opportunistic fullscreen & landscape lock (never blocks user if unsupported)
@@ -461,6 +519,7 @@ document.addEventListener('touchmove', (e) => {
         } else {
           setPhase('PLAYING');
           startTimer(state.durationSec, state.startedAt);
+          realtimeClient.connect(saved.sessionId);
         }
         poller.start(false);
       } else {

@@ -11,12 +11,14 @@ import { backendClient } from '../services/backendClient.js';
 import { applyTheme } from '../services/themeEngine.js';
 import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
-import { enableAutoFullscreen } from '../services/fullscreen.js';
+import { enableAutoFullscreen, requestAppFullscreen } from '../services/fullscreen.js';
+import { BoothRealtimeHost } from '../services/realtimeLink.js';
 import { ClawCanvasEngine } from '../components/clawCanvas.js';
 import { renderQRSvg } from '../utils/qrcode.js';
 import { escapeHtml, formatTimer, tierColor } from '../utils/format.js';
 
 const el = {
+  fsActivateBtn: document.getElementById('fsActivateBtn'),
   brandLogoSlot: document.getElementById('brandLogoSlot'),
   brandName: document.getElementById('brandName'),
   brandTagline: document.getElementById('brandTagline'),
@@ -54,7 +56,27 @@ let appState = {
   lastRenderedQrUrl: '',
   lastConfigSig: '',
   dropTriggeredForSession: '',
+  lastP2pInputAt: 0,
 };
+
+const DIR_LABELS = { NONE: 'STANDBY', UP: 'MAJU ▲', DOWN: 'MUNDUR ▼', LEFT: 'KIRI ◀', RIGHT: 'KANAN ▶' };
+
+const realtimeHost = new BoothRealtimeHost({
+  onControl: (msg) => {
+    if (!msg || String(msg.session_id || '').toUpperCase() !== appState.sessionId) return;
+    if (appState.uiState !== 'PLAYING') return;
+    appState.lastP2pInputAt = Date.now();
+    const dir = String(msg.dpad_dir || 'NONE').toUpperCase();
+    el.activeDirLabel.textContent = msg.drop_requested ? 'DROP!' : (DIR_LABELS[dir] || 'STANDBY');
+    engine.setDpadDirection(msg.drop_requested ? 'NONE' : dir);
+    if (msg.drop_requested === true && appState.dropTriggeredForSession !== appState.sessionId) {
+      triggerDropSequence();
+    }
+  },
+  onStatus: () => {
+    // Silent operation on TV display
+  },
+});
 
 const engine = new ClawCanvasEngine(el.canvas, {
   onResolveNeeded: async (dropMeta = {}) => {
@@ -178,12 +200,14 @@ function enterIdleState(sessionId) {
   appState.sessionId = sessionId;
   appState.uiState = 'IDLE';
   appState.dropTriggeredForSession = '';
+  appState.lastP2pInputAt = 0;
   engine.setMode('IDLE');
 
   el.idleQrDock.classList.remove('hidden');
   el.playingHud.classList.add('hidden');
   el.resultOverlay.classList.add('hidden');
   renderQrCode(sessionId);
+  realtimeHost.openForSession(sessionId);
 }
 
 function enterPlayingState(session) {
@@ -194,9 +218,11 @@ function enterPlayingState(session) {
   if (isNewSession) {
     appState.uiState = 'PLAYING';
     appState.dropTriggeredForSession = '';
+    appState.lastP2pInputAt = 0;
     soundFx.unlock();
     soundFx.pair();
     engine.setMode('PLAYING');
+    realtimeHost.openForSession(session.session_id);
     const dur = session.duration_sec || appState.config.gameplay?.session_duration_sec || 45;
     startPlayingTimer(dur, session.started_at || session.updated_at);
   }
@@ -206,10 +232,13 @@ function enterPlayingState(session) {
   el.playingHud.classList.remove('hidden');
   el.activePlayerName.textContent = session.player_name || 'Pemain';
 
-  const dir = String(session.dpad_dir || 'NONE').toUpperCase();
-  const dirNames = { NONE: 'STANDBY', UP: 'MAJU ▲', DOWN: 'MUNDUR ▼', LEFT: 'KIRI ◀', RIGHT: 'KANAN ▶' };
-  el.activeDirLabel.textContent = dirNames[dir] || 'STANDBY';
-  engine.setDpadDirection(dir);
+  // When P2P WebRTC is active and recently sent input, do NOT let stale GAS HTTP polls overwrite the claw direction!
+  const p2pLive = realtimeHost.isConnected() && Date.now() - appState.lastP2pInputAt < 5000;
+  if (!p2pLive) {
+    const dir = String(session.dpad_dir || 'NONE').toUpperCase();
+    el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STANDBY';
+    engine.setDpadDirection(dir);
+  }
 
   if ((session.drop_requested === true || session.drop_requested === 'true') && appState.dropTriggeredForSession !== session.session_id) {
     triggerDropSequence();
@@ -252,6 +281,13 @@ function showResultScreen(res) {
   }
 
   el.resultOverlay.classList.remove('hidden');
+  // Instant result push to player phone via WebRTC (zero GAS wait!)
+  realtimeHost.sendToController({
+    type: 'result',
+    session_id: appState.sessionId,
+    won,
+    prize: won ? res.prize : null,
+  });
 
   stopSessionTimers();
   const autoSec = Math.max(10, Number(appState.config.gameplay?.result_auto_reset_sec || 25));
@@ -349,11 +385,23 @@ async function pollState() {
 
 const poller = new AdaptivePoller(
   pollState,
-  () => (appState.uiState === 'PLAYING' || appState.uiState === 'SEQUENCE' ? 180 : 1200)
+  () => {
+    if (appState.uiState === 'PLAYING' || appState.uiState === 'SEQUENCE') {
+      // If P2P WebRTC is live, GAS only needs a relaxed safety check
+      return realtimeHost.isConnected() ? 1800 : 750;
+    }
+    return 1400;
+  }
 );
 
-// Auto-fullscreen across browsers & Android TV + unlock audio on first interaction
-enableAutoFullscreen();
+// Auto-fullscreen across browsers & Android TV; tiny icon hides immediately once fullscreen is active
+enableAutoFullscreen((isFs) => {
+  if (el.fsActivateBtn) el.fsActivateBtn.classList.toggle('hidden', isFs);
+});
+el.fsActivateBtn?.addEventListener('click', () => {
+  requestAppFullscreen();
+  soundFx.unlock();
+});
 window.addEventListener('pointerdown', () => soundFx.unlock(), { once: true });
 
 // Boot

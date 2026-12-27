@@ -1,16 +1,12 @@
 /**
- * 2.5D HTML5 Canvas Claw Machine Engine (60fps render loop).
- * Supports custom asset slots:
- *   - background_layer : backdrop inside the glass cabinet
- *   - claw_head        : motor / carriage head at the end of the cable
- *   - claw_arm         : optional custom arm/prong graphic (falls back to articulated 3-prong vector)
- *   - chute_zone       : drop chute overlay in the front-left corner
- *   - prize.image_url  : prize sprite inside glass capsule / plush standee
- *
- * Animations:
- *   - IDLE sway & ambient lighting
- *   - Active 2.5D D-Pad movement (X left/right, Y depth back/front) with pendulum swing
- *   - DROP sequence: descend -> clamp -> lift -> (WIN: carry to chute & drop | LOSE: slip & near-miss!)
+ * 2.5D HTML5 Canvas Claw Machine Engine — Physics-Feel Edition (60fps).
+ * Features:
+ *   - Real ball-to-ball collision & jostle physics when the claw drops and lands
+ *   - Organic claw gantry inertia, cable spring bounce, pendulum swing, & hinged 3-prong grip
+ *   - Natural slip/near-miss physics: balls wobble, slip out, tumble, bounce twice, roll & stay
+ *     where they landed (never teleporting back to a grid home!)
+ *   - Strict hit-detection: dropping on empty space or chute ALWAYS lifts an empty claw
+ *   - Full custom asset slot support: background_layer, claw_head, claw_arm, chute_zone, prize sprites
  */
 
 import { tierColor } from '../utils/format.js';
@@ -33,20 +29,18 @@ export class ClawCanvasEngine {
 
     // Cabinet playfield inner bounds (logical coordinates)
     this.box = {
-      left: 56,
-      right: 584,
-      top: 74,
+      left: 52,
+      right: 588,
+      top: 72,
       bottom: 690,
-      floorTop: 486,
+      floorTop: 484,
       floorBottom: 668,
     };
 
     // Chute location in normalized playfield space (front-left)
     this.chute = { nx: 0.16, ny: 0.80 };
-    // Real grab radius (normalized floor distance) — dropping outside this ALWAYS misses
     this.grabRadius = 0.115;
 
-    // Theme tokens (updated from config)
     this.theme = {
       primary: '#00F0FF',
       secondary: '#8B5CF6',
@@ -55,28 +49,30 @@ export class ClawCanvasEngine {
       bgTintSecondary: '#160B36',
     };
 
-    // Image cache
     this.images = new Map();
     this.assets = {};
 
-    // Game state & claw coordinates (normalized nx, ny in 0..1 inside floor)
     this.mode = 'IDLE'; // IDLE | PLAYING | SEQUENCE | RESULT
     this.dpadDir = 'NONE';
+
     this.claw = {
-      nx: 0.5,
-      ny: 0.45,
+      nx: 0.52,
+      ny: 0.44,
       vx: 0,
       vy: 0,
-      cableLen: 0, // 0 = retracted, 1 = full reach down to floor
-      open: 0.85,  // 0 = closed tight, 1 = wide open
+      cableLen: 0,
+      cableVel: 0,
+      open: 0.85,
+      openTarget: 0.85,
       sway: 0,
       swayVel: 0,
-      shake: 0,
+      jolt: 0,
+      motorVib: 0,
+      recoil: 0,
     };
 
-    // Sequence state machine
     this.seq = {
-      phase: 'NONE', // DESCEND | WAIT_RESOLVE | GRAB | LIFT | CARRY | SLIP_FALL | DROP_INTO_CHUTE
+      phase: 'NONE', // DESCEND | CLAMP | WAIT_RESOLVE | LIFT | CARRY | SLIP_FALL | DROP_INTO_CHUTE | SETTLE_DELAY
       timer: 0,
       targetItem: null,
       hitTarget: false,
@@ -84,20 +80,25 @@ export class ClawCanvasEngine {
       resolvePromise: null,
       resolvedData: null,
       slipTriggered: false,
-      startNx: 0.5,
-      startNy: 0.45,
+      slipAtCarry: false,
+      slipProgress: 0.58,
+      grabOffsetNx: 0,
+      grabOffsetNy: 0,
+      wobbleFreq: 9,
+      wobbleDir: 1,
     };
 
-    // Prizes displayed inside the machine
     this.prizeDefs = [];
     this.items = [];
     this.particles = [];
-    this.ambientDust = Array.from({ length: 24 }, () => ({
+    this.ripples = [];
+    this.ambientDust = Array.from({ length: 28 }, () => ({
       x: Math.random(),
       y: Math.random(),
-      r: 1.2 + Math.random() * 2.4,
-      speed: 0.01 + Math.random() * 0.025,
-      alpha: 0.16 + Math.random() * 0.35,
+      r: 1.1 + Math.random() * 2.6,
+      speed: 0.008 + Math.random() * 0.022,
+      drift: (Math.random() - 0.5) * 0.008,
+      alpha: 0.14 + Math.random() * 0.34,
     }));
 
     this.resize();
@@ -193,20 +194,19 @@ export class ClawCanvasEngine {
           { prize_id: 'D5', name: 'Mystery Box', value_tier: 5, image_url: '' },
         ];
 
-    const slots = [
-      // Back row (smaller depth scale)
-      { nx: 0.22, ny: 0.20 }, { nx: 0.40, ny: 0.17 }, { nx: 0.58, ny: 0.19 }, { nx: 0.77, ny: 0.21 }, { nx: 0.88, ny: 0.31 },
-      // Mid row
-      { nx: 0.33, ny: 0.43 }, { nx: 0.50, ny: 0.41 }, { nx: 0.68, ny: 0.44 }, { nx: 0.84, ny: 0.52 },
-      // Front row (avoiding chute front-left at nx < 0.29, ny > 0.60)
-      { nx: 0.40, ny: 0.68 }, { nx: 0.57, ny: 0.67 }, { nx: 0.74, ny: 0.70 }, { nx: 0.86, ny: 0.78 },
-      { nx: 0.48, ny: 0.84 }, { nx: 0.66, ny: 0.85 },
+    // Natural staggered cluster avoiding the front-left drop chute well
+    const seeds = [
+      { nx: 0.19, ny: 0.18 }, { nx: 0.34, ny: 0.15 }, { nx: 0.49, ny: 0.21 }, { nx: 0.65, ny: 0.16 }, { nx: 0.82, ny: 0.20 },
+      { nx: 0.27, ny: 0.36 }, { nx: 0.42, ny: 0.38 }, { nx: 0.58, ny: 0.35 }, { nx: 0.74, ny: 0.39 }, { nx: 0.88, ny: 0.36 },
+      { nx: 0.37, ny: 0.56 }, { nx: 0.53, ny: 0.54 }, { nx: 0.69, ny: 0.57 }, { nx: 0.84, ny: 0.58 },
+      { nx: 0.43, ny: 0.74 }, { nx: 0.59, ny: 0.76 }, { nx: 0.75, ny: 0.75 }, { nx: 0.86, ny: 0.84 },
+      { nx: 0.51, ny: 0.87 },
     ];
 
-    this.items = slots.map((slot, i) => {
+    this.items = seeds.map((slot, i) => {
       const def = defs[i % defs.length];
-      const jitterX = (Math.sin(i * 12.9898) * 0.5) * 0.035;
-      const jitterY = (Math.cos(i * 78.233) * 0.5) * 0.035;
+      const jitterX = (Math.sin(i * 19.37) * 0.5) * 0.032;
+      const jitterY = (Math.cos(i * 41.13) * 0.5) * 0.028;
       return {
         id: `ITEM-${i}`,
         prize_id: def.prize_id,
@@ -214,18 +214,28 @@ export class ClawCanvasEngine {
         image_url: def.image_url || '',
         value_tier: Number(def.value_tier) || 1,
         color: tierColor(def.value_tier || 1),
-        homeNx: slot.nx + jitterX,
-        homeNy: slot.ny + jitterY,
-        nx: slot.nx + jitterX,
-        ny: slot.ny + jitterY,
-        liftZ: 0, // 0 = on floor, 1 = lifted to gantry
-        tilt: Math.sin(i * 4.1) * 0.16,
+        nx: Math.max(0.11, Math.min(0.90, slot.nx + jitterX)),
+        ny: Math.max(0.12, Math.min(0.88, slot.ny + jitterY)),
+        vx: 0,
+        vy: 0,
+        liftZ: 0,
+        vz: 0,
+        tilt: Math.sin(i * 5.7) * 0.45,
+        vTilt: 0,
+        squash: 0, // 0 = round, >0 = slightly squashed on landing bounce
+        radN: 0.068 + (i % 3) * 0.005, // slightly varied capsule sizes
+        glintPhase: i * 1.17,
         alpha: 1,
-        fallingVel: 0,
         visible: true,
         grabbed: false,
+        falling: false,
       };
     });
+
+    // Run a few quiet relaxation ticks so the starting pile looks organically nestled
+    for (let k = 0; k < 20; k++) {
+      this.resolveBallCollisions();
+    }
   }
 
   setMode(mode) {
@@ -236,16 +246,21 @@ export class ClawCanvasEngine {
       this.seq.phase = 'NONE';
       this.seq.grabbedItem = null;
       this.seq.targetItem = null;
-      this.claw.cableLen = 0;
-      this.claw.open = 0.85;
-      this.items.forEach((it) => {
-        it.nx = it.homeNx;
-        it.ny = it.homeNy;
-        it.liftZ = 0;
-        it.alpha = 1;
-        it.visible = true;
-        it.grabbed = false;
-      });
+      this.claw.cableVel = 0;
+      this.claw.openTarget = 0.84;
+      // Only replenish missing won items smoothly; keep existing pile natural!
+      const visibleCount = this.items.filter((i) => i.visible).length;
+      if (visibleCount < 14) {
+        this.populateItems();
+      } else {
+        this.items.forEach((it) => {
+          it.grabbed = false;
+          it.falling = false;
+          it.liftZ = 0;
+          it.vz = 0;
+          it.alpha = 1;
+        });
+      }
     }
   }
 
@@ -253,51 +268,8 @@ export class ClawCanvasEngine {
     this.dpadDir = String(dir || 'NONE').toUpperCase();
   }
 
-  triggerDrop() {
-    if (this.seq.phase !== 'NONE') return false;
-    this.mode = 'SEQUENCE';
-    this.dpadDir = 'NONE';
-    this.seq.phase = 'DESCEND';
-    this.seq.timer = 0;
-    this.seq.startNx = this.claw.nx;
-    this.seq.startNy = this.claw.ny;
-    this.seq.resolvedData = null;
-    this.seq.slipTriggered = false;
-    this.seq.grabbedItem = null;
-
-    const hitInfo = this.evaluateGrabTarget(this.claw.nx, this.claw.ny);
-    this.seq.targetItem = hitInfo.hit ? hitInfo.item : null;
-    this.seq.hitTarget = hitInfo.hit;
-    this.claw.open = 1;
-    this.onSound('drop');
-
-    // Tell backend truthfully whether claw actually aligned over a ball & which prize ID
-    const dropMeta = {
-      hit_target: hitInfo.hit,
-      target_prize_id: hitInfo.hit && hitInfo.item ? hitInfo.item.prize_id : '',
-      drop_nx: Number(this.claw.nx.toFixed(3)),
-      drop_ny: Number(this.claw.ny.toFixed(3)),
-    };
-
-    this.seq.resolvePromise = Promise.resolve()
-      .then(() => this.onResolveNeeded(dropMeta))
-      .then((res) => {
-        // Hard client-side safety guard: NEVER allow a win when claw missed every ball
-        if (!hitInfo.hit) {
-          this.seq.resolvedData = { won: false, prize: null, reason: 'missed_target' };
-        } else {
-          this.seq.resolvedData = res || { won: false, prize: null };
-        }
-        return this.seq.resolvedData;
-      })
-      .catch(() => {
-        this.seq.resolvedData = { won: false, prize: null, reason: 'error' };
-      });
-    return true;
-  }
-
   isOverChute(nx, ny) {
-    return Math.hypot(nx - this.chute.nx, ny - this.chute.ny) < 0.17;
+    return Math.hypot(nx - this.chute.nx, ny - this.chute.ny) < 0.165;
   }
 
   evaluateGrabTarget(nx, ny) {
@@ -308,7 +280,6 @@ export class ClawCanvasEngine {
     let bestDist = Infinity;
     for (const item of this.items) {
       if (!item.visible) continue;
-      // Weight depth slightly so visual overlap matches hit check
       const dx = item.nx - nx;
       const dy = (item.ny - ny) * 1.1;
       const d = Math.hypot(dx, dy);
@@ -324,54 +295,165 @@ export class ClawCanvasEngine {
     };
   }
 
-  findNearestItem(nx, ny) {
-    return this.evaluateGrabTarget(nx, ny).item;
+  triggerDrop() {
+    if (this.seq.phase !== 'NONE') return false;
+    this.mode = 'SEQUENCE';
+    this.dpadDir = 'NONE';
+    this.seq.phase = 'DESCEND';
+    this.seq.timer = 0;
+    this.seq.resolvedData = null;
+    this.seq.slipTriggered = false;
+    this.seq.grabbedItem = null;
+
+    // Randomize slip feel so every near-miss looks genuinely physical & unpredictable!
+    this.seq.slipAtCarry = Math.random() < 0.42;
+    this.seq.slipProgress = 0.48 + Math.random() * 0.34;
+    this.seq.wobbleFreq = 8 + Math.random() * 5;
+    this.seq.wobbleDir = Math.random() < 0.5 ? -1 : 1;
+
+    const hitInfo = this.evaluateGrabTarget(this.claw.nx, this.claw.ny);
+    this.seq.targetItem = hitInfo.hit ? hitInfo.item : null;
+    this.seq.hitTarget = hitInfo.hit;
+
+    if (hitInfo.hit && hitInfo.item) {
+      // Preserve actual slight off-center offset so off-center grabs look authentic!
+      this.seq.grabOffsetNx = (hitInfo.item.nx - this.claw.nx) * 0.55;
+      this.seq.grabOffsetNy = (hitInfo.item.ny - this.claw.ny) * 0.55;
+    } else {
+      this.seq.grabOffsetNx = 0;
+      this.seq.grabOffsetNy = 0;
+    }
+
+    this.claw.openTarget = 1.05;
+    this.claw.cableVel = 0;
+    this.onSound('drop');
+
+    const dropMeta = {
+      hit_target: hitInfo.hit,
+      target_prize_id: hitInfo.hit && hitInfo.item ? hitInfo.item.prize_id : '',
+      drop_nx: Number(this.claw.nx.toFixed(3)),
+      drop_ny: Number(this.claw.ny.toFixed(3)),
+    };
+
+    this.seq.resolvePromise = Promise.resolve()
+      .then(() => this.onResolveNeeded(dropMeta))
+      .then((res) => {
+        if (!hitInfo.hit) {
+          this.seq.resolvedData = { won: false, prize: null, reason: 'missed_target' };
+        } else {
+          this.seq.resolvedData = res || { won: false, prize: null };
+        }
+        return this.seq.resolvedData;
+      })
+      .catch(() => {
+        this.seq.resolvedData = { won: false, prize: null, reason: 'error' };
+      });
+    return true;
   }
 
-  findItemForPrize(prize) {
-    if (!prize) return this.findNearestItem(this.claw.nx, this.claw.ny);
-    // Prefer matching prize_id nearest to claw, otherwise adopt the nearest visual capsule
-    let best = null;
-    let bestDist = Infinity;
+  /** Push neighboring balls outward when the claw slams down or a ball lands */
+  impulseNearbyBalls(nx, ny, radius = 0.21, strength = 0.28, exclude = null) {
     for (const item of this.items) {
-      if (!item.visible) continue;
-      if (item.prize_id === prize.prize_id) {
-        const d = Math.hypot(item.nx - this.claw.nx, item.ny - this.claw.ny);
-        if (d < bestDist) {
-          bestDist = d;
-          best = item;
-        }
+      if (!item.visible || item === exclude || item.grabbed) continue;
+      const dx = item.nx - nx;
+      const dy = item.ny - ny;
+      const d = Math.hypot(dx, dy);
+      if (d > 0.001 && d < radius) {
+        const push = (1 - d / radius) * strength;
+        item.vx += (dx / d) * push;
+        item.vy += (dy / d) * push;
+        item.vTilt += (dx >= 0 ? 1 : -1) * push * 8;
+        item.squash = Math.min(0.22, item.squash + push * 0.45);
       }
     }
-    if (best) return best;
-    const nearest = this.findNearestItem(this.claw.nx, this.claw.ny);
-    if (nearest) {
-      nearest.prize_id = prize.prize_id;
-      nearest.name = prize.name;
-      nearest.image_url = prize.image_url || '';
-      nearest.value_tier = prize.value_tier || 1;
-      nearest.color = tierColor(prize.value_tier || 1);
-      if (prize.image_url) this.preloadImage(prize.image_url);
-    }
-    return nearest;
   }
 
-  spawnConfetti(x, y, count = 46) {
+  /** Simple natural ball-to-ball collision & wall containment */
+  resolveBallCollisions() {
+    const active = this.items.filter((i) => i.visible && !i.grabbed && i.liftZ < 0.08);
+    for (let i = 0; i < active.length; i++) {
+      const a = active[i];
+      for (let j = i + 1; j < active.length; j++) {
+        const b = active[j];
+        const dx = b.nx - a.nx;
+        const dy = b.ny - a.ny;
+        const minD = (a.radN + b.radN) * 0.92;
+        const d = Math.hypot(dx, dy);
+        if (d > 0.0001 && d < minD) {
+          const overlap = (minD - d) * 0.5;
+          const ux = dx / d;
+          const uy = dy / d;
+          a.nx -= ux * overlap;
+          a.ny -= uy * overlap;
+          b.nx += ux * overlap;
+          b.ny += uy * overlap;
+
+          // Exchange slight velocity for rolling domino effect
+          const rvx = b.vx - a.vx;
+          const rvy = b.vy - a.vy;
+          const velAlong = rvx * ux + rvy * uy;
+          if (velAlong < 0) {
+            const imp = -0.58 * velAlong;
+            a.vx -= imp * ux;
+            a.vy -= imp * uy;
+            b.vx += imp * ux;
+            b.vy += imp * uy;
+            a.vTilt -= imp * 6;
+            b.vTilt += imp * 6;
+          }
+        }
+      }
+
+      // Soft cabinet boundary walls
+      if (a.nx < 0.11) { a.nx = 0.11; a.vx = Math.abs(a.vx) * 0.45; }
+      if (a.nx > 0.91) { a.nx = 0.91; a.vx = -Math.abs(a.vx) * 0.45; }
+      if (a.ny < 0.12) { a.ny = 0.12; a.vy = Math.abs(a.vy) * 0.45; }
+      if (a.ny > 0.89) { a.ny = 0.89; a.vy = -Math.abs(a.vy) * 0.45; }
+
+      // Keep balls outside the recessed drop chute glass rim
+      const cdx = a.nx - this.chute.nx;
+      const cdy = a.ny - this.chute.ny;
+      const cd = Math.hypot(cdx, cdy);
+      const chuteFence = 0.21;
+      if (cd < chuteFence && cd > 0.001) {
+        const pushOut = chuteFence - cd;
+        a.nx += (cdx / cd) * pushOut;
+        a.ny += (cdy / cd) * pushOut;
+        a.vx += (cdx / cd) * 0.08;
+        a.vy += (cdy / cd) * 0.08;
+      }
+    }
+  }
+
+  spawnRipple(nx, ny, color = null) {
+    const pt = this.floorPoint(nx, ny);
+    this.ripples.push({
+      x: pt.x,
+      y: pt.y,
+      r: 8 * pt.scale,
+      maxR: 62 * pt.scale,
+      life: 0,
+      maxLife: 0.48,
+      color: color || this.theme.primary,
+    });
+  }
+
+  spawnConfetti(x, y, count = 58) {
     const colors = [this.theme.primary, this.theme.secondary, this.theme.accent, '#FACC15', '#FFFFFF'];
     for (let i = 0; i < count; i++) {
       const ang = Math.random() * Math.PI * 2;
-      const spd = 90 + Math.random() * 240;
+      const spd = 85 + Math.random() * 260;
       this.particles.push({
         x,
         y,
         vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd - 140,
+        vy: Math.sin(ang) * spd - 165,
         size: 4 + Math.random() * 6,
         color: colors[i % colors.length],
         life: 0,
-        maxLife: 1.1 + Math.random() * 0.9,
+        maxLife: 1.15 + Math.random() * 0.95,
         rot: Math.random() * Math.PI,
-        vRot: (Math.random() - 0.5) * 10,
+        vRot: (Math.random() - 0.5) * 11,
       });
     }
   }
@@ -379,16 +461,21 @@ export class ClawCanvasEngine {
   update(dt) {
     this.time += dt;
 
-    // Ambient dust drift
+    // Ambient floating dust
     for (const d of this.ambientDust) {
       d.y -= d.speed * dt;
-      if (d.y < -0.02) {
-        d.y = 1.02;
-        d.x = Math.random();
-      }
+      d.x += Math.sin(this.time * 0.7 + d.r * 3) * d.drift * dt;
+      if (d.y < -0.02) { d.y = 1.02; d.x = Math.random(); }
+      if (d.x < -0.02) d.x = 1.02;
+      if (d.x > 1.02) d.x = -0.02;
     }
 
-    // Particles
+    // Ripples & confetti particles
+    for (let i = this.ripples.length - 1; i >= 0; i--) {
+      const rp = this.ripples[i];
+      rp.life += dt;
+      if (rp.life >= rp.maxLife) this.ripples.splice(i, 1);
+    }
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.life += dt;
@@ -399,27 +486,68 @@ export class ClawCanvasEngine {
       if (p.life >= p.maxLife) this.particles.splice(i, 1);
     }
 
-    // Pendulum sway spring physics
-    const accel = -this.claw.sway * 26 - this.claw.swayVel * 4.2;
-    this.claw.swayVel += accel * dt;
+    // Update free-rolling / falling ball physics
+    for (const item of this.items) {
+      if (!item.visible || item.grabbed) continue;
+      item.nx += item.vx * dt;
+      item.ny += item.vy * dt;
+      item.tilt += item.vTilt * dt;
+
+      // Ground rolling friction
+      const friction = item.liftZ > 0.02 ? 0.992 : 0.86;
+      item.vx *= Math.pow(friction, dt * 60);
+      item.vy *= Math.pow(friction, dt * 60);
+      item.vTilt *= Math.pow(item.liftZ > 0.02 ? 0.985 : 0.82, dt * 60);
+      item.squash *= Math.pow(0.75, dt * 60);
+
+      // Gravity & natural floor bounces when falling from a slip!
+      if (item.falling) {
+        item.vz -= 3.6 * dt;
+        item.liftZ += item.vz * dt;
+        if (item.liftZ <= 0) {
+          item.liftZ = 0;
+          if (Math.abs(item.vz) > 0.38) {
+            // Bounce off pile with outward roll + jostle neighbors
+            item.vz = -item.vz * 0.44;
+            item.squash = 0.24;
+            item.vx += (Math.random() - 0.5) * 0.26;
+            item.vy += (Math.random() - 0.5) * 0.22;
+            item.vTilt += (Math.random() - 0.5) * 9;
+            this.spawnRipple(item.nx, item.ny, item.color);
+            this.impulseNearbyBalls(item.nx, item.ny, 0.20, 0.22, item);
+          } else {
+            item.vz = 0;
+            item.falling = false;
+          }
+        }
+      }
+    }
+    this.resolveBallCollisions();
+
+    // Smooth spring interpolation for claw open angle, sway & recoil
+    this.claw.open += (this.claw.openTarget - this.claw.open) * Math.min(1, dt * 11);
+    const swayAccel = -this.claw.sway * 22 - this.claw.swayVel * 3.4;
+    this.claw.swayVel += swayAccel * dt;
     this.claw.sway += this.claw.swayVel * dt;
+    this.claw.jolt *= Math.pow(0.76, dt * 60);
+    this.claw.recoil *= Math.pow(0.78, dt * 60);
 
     if (this.mode === 'IDLE') {
-      // Gentle figure-8 showcase motion
-      const targetNx = 0.5 + Math.sin(this.time * 0.55) * 0.24;
-      const targetNy = 0.44 + Math.sin(this.time * 1.1) * 0.14;
+      const targetNx = 0.50 + Math.sin(this.time * 0.48) * 0.25;
+      const targetNy = 0.44 + Math.sin(this.time * 0.96) * 0.14;
       const dx = targetNx - this.claw.nx;
-      this.claw.nx += dx * dt * 2.2;
-      this.claw.ny += (targetNy - this.claw.ny) * dt * 2.2;
-      this.claw.swayVel += dx * 2.4;
-      this.claw.open = 0.78 + Math.sin(this.time * 1.8) * 0.08;
-      this.claw.cableLen += (0.04 - this.claw.cableLen) * dt * 4;
+      const dy = targetNy - this.claw.ny;
+      this.claw.nx += dx * dt * 2.1;
+      this.claw.ny += dy * dt * 2.1;
+      this.claw.swayVel += dx * 2.8 * dt * 10;
+      this.claw.openTarget = 0.78 + Math.sin(this.time * 1.9) * 0.09;
+      this.claw.cableLen += (0.045 - this.claw.cableLen) * dt * 4;
       return;
     }
 
     if (this.mode === 'PLAYING') {
-      const speedX = 0.52;
-      const speedY = 0.46;
+      const speedX = 0.56;
+      const speedY = 0.50;
       let moveX = 0;
       let moveY = 0;
       if (this.dpadDir === 'LEFT') moveX = -1;
@@ -431,14 +559,21 @@ export class ClawCanvasEngine {
         this.onSound('move');
       }
 
-      this.claw.vx += (moveX * speedX - this.claw.vx) * Math.min(1, dt * 12);
-      this.claw.vy += (moveY * speedY - this.claw.vy) * Math.min(1, dt * 12);
+      // Snappy motor accel + natural deceleration glide
+      const accel = (moveX !== 0 || moveY !== 0) ? 16 : 9;
+      this.claw.vx += (moveX * speedX - this.claw.vx) * Math.min(1, dt * accel);
+      this.claw.vy += (moveY * speedY - this.claw.vy) * Math.min(1, dt * accel);
 
-      this.claw.nx = Math.max(0.09, Math.min(0.91, this.claw.nx + this.claw.vx * dt));
-      this.claw.ny = Math.max(0.10, Math.min(0.88, this.claw.ny + this.claw.vy * dt));
-      this.claw.swayVel += -this.claw.vx * 1.35 * dt * 12;
+      const nextNx = Math.max(0.09, Math.min(0.91, this.claw.nx + this.claw.vx * dt));
+      const nextNy = Math.max(0.10, Math.min(0.88, this.claw.ny + this.claw.vy * dt));
+      const dVx = (nextNx - this.claw.nx) / dt - this.claw.vx;
+      this.claw.nx = nextNx;
+      this.claw.ny = nextNy;
+
+      // Inertial pendulum swing when moving or hitting wall stops
+      this.claw.swayVel += (-this.claw.vx * 1.6 + dVx * 0.15) * dt * 9;
       this.claw.cableLen += (0.05 - this.claw.cableLen) * dt * 6;
-      this.claw.open += (0.92 - this.claw.open) * dt * 6;
+      this.claw.openTarget = 0.92;
       return;
     }
 
@@ -452,19 +587,32 @@ export class ClawCanvasEngine {
     s.timer += dt;
 
     if (s.phase === 'DESCEND') {
-      this.claw.cableLen = Math.min(1, this.claw.cableLen + dt * 1.05);
-      this.claw.open = Math.min(1, this.claw.open + dt * 2.5);
+      // Gravity-accelerated cable drop feel
+      this.claw.cableVel = Math.min(1.45, this.claw.cableVel + dt * 2.1);
+      this.claw.cableLen = Math.min(1, this.claw.cableLen + this.claw.cableVel * dt);
       if (this.claw.cableLen >= 1) {
-        s.phase = 'GRAB';
+        this.claw.cableLen = 1;
+        this.claw.cableVel = 0;
+        this.claw.recoil = 0.045;
+        this.claw.swayVel += (Math.random() - 0.5) * 1.4;
+        this.spawnRipple(this.claw.nx, this.claw.ny);
+        // Physically jostle surrounding balls as the heavy metal claw lands!
+        this.impulseNearbyBalls(this.claw.nx, this.claw.ny, 0.23, 0.24, s.targetItem);
+        s.phase = 'CLAMP';
         s.timer = 0;
         this.onSound('clamp');
       }
       return;
     }
 
-    if (s.phase === 'GRAB') {
-      this.claw.open = Math.max(0.08, this.claw.open - dt * 2.8);
-      if (s.timer >= 0.45) {
+    if (s.phase === 'CLAMP') {
+      this.claw.openTarget = s.hitTarget ? 0.14 : 0.04;
+      if (s.targetItem) {
+        // Subtle squeeze wobble as prongs close around capsule
+        s.targetItem.tilt += Math.sin(this.time * 28) * 0.025;
+        s.targetItem.squash = 0.10;
+      }
+      if (s.timer >= 0.42) {
         s.phase = 'WAIT_RESOLVE';
         s.timer = 0;
       }
@@ -472,13 +620,10 @@ export class ClawCanvasEngine {
     }
 
     if (s.phase === 'WAIT_RESOLVE') {
-      // Wait briefly for backend response (max 4s safety fallback)
-      if (s.resolvedData || s.timer > 4.0) {
+      if (s.resolvedData || s.timer > 3.6) {
         if (!s.resolvedData) s.resolvedData = { won: false, prize: null };
-        // ONLY physically grab a ball if the claw actually hit one!
         if (s.hitTarget && s.targetItem) {
           const item = s.targetItem;
-          // Sync visual label/sprite only if server selected a different prize for the grabbed capsule
           if (s.resolvedData.won && s.resolvedData.prize && s.resolvedData.prize.prize_id !== item.prize_id) {
             item.prize_id = s.resolvedData.prize.prize_id;
             item.name = s.resolvedData.prize.name;
@@ -488,77 +633,58 @@ export class ClawCanvasEngine {
             if (item.image_url) this.preloadImage(item.image_url);
           }
           item.grabbed = true;
+          item.falling = false;
           s.grabbedItem = item;
         } else {
-          // Missed all balls: lift an empty claw!
           s.grabbedItem = null;
           s.resolvedData = { won: false, prize: null, reason: 'missed_target' };
         }
         s.phase = 'LIFT';
         s.timer = 0;
+        this.claw.motorVib = 1;
       }
       return;
     }
 
     if (s.phase === 'LIFT') {
-      this.claw.cableLen = Math.max(0.06, this.claw.cableLen - dt * 0.85);
+      // Slightly slower heave when carrying a capsule (adds real weight!)
+      const liftSpeed = s.grabbedItem ? 0.62 : 0.92;
+      this.claw.cableLen = Math.max(0.055, this.claw.cableLen - dt * liftSpeed);
       const liftProgress = 1 - this.claw.cableLen;
+
       if (s.grabbedItem) {
-        s.grabbedItem.nx += (this.claw.nx - s.grabbedItem.nx) * Math.min(1, dt * 12);
-        s.grabbedItem.ny += (this.claw.ny - s.grabbedItem.ny) * Math.min(1, dt * 12);
+        const won = Boolean(s.resolvedData && s.resolvedData.won);
+        // Subtle nervous wobble as ball rises if losing (telegraphs natural slip!)
+        const wobbleAmp = won ? 0.004 : 0.012 + liftProgress * 0.018;
+        const wobX = Math.sin(this.time * s.wobbleFreq) * wobbleAmp;
+        const wobY = Math.cos(this.time * s.wobbleFreq * 0.7) * wobbleAmp * 0.5;
+        s.grabbedItem.nx = this.claw.nx + s.grabOffsetNx + wobX;
+        s.grabbedItem.ny = this.claw.ny + s.grabOffsetNy + wobY;
         s.grabbedItem.liftZ = Math.max(0, Math.min(1, liftProgress));
-        s.grabbedItem.tilt = Math.sin(this.time * 9) * 0.08;
+        s.grabbedItem.tilt = Math.sin(this.time * 7.5) * (won ? 0.09 : 0.24);
       }
 
-      // If missed completely -> open empty claw & finish cleanly once lifted
       if (!s.hitTarget) {
-        if (this.claw.cableLen <= 0.065) {
+        if (this.claw.cableLen <= 0.06) {
           this.onSound('slip');
-          this.claw.open = 0.85;
-          this.finishSequence();
+          this.claw.openTarget = 0.85;
+          s.phase = 'SETTLE_DELAY';
+          s.timer = 0;
         }
         return;
       }
 
-      // Near-miss slip halfway up when hit a ball but dynamic win-rate rolled no-win
+      // Natural mid-lift slip (if chosen not to slip during carry)
       const won = Boolean(s.resolvedData && s.resolvedData.won);
-      if (!won && !s.slipTriggered && liftProgress > 0.56) {
-        s.slipTriggered = true;
-        this.claw.open = 0.72;
-        this.claw.swayVel += 2.2;
-        this.onSound('slip');
-        if (s.grabbedItem) {
-          s.grabbedItem.grabbed = false;
-          s.grabbedItem.fallingVel = 0;
-        }
-        s.phase = 'SLIP_FALL';
-        s.timer = 0;
+      if (!won && !s.slipAtCarry && !s.slipTriggered && liftProgress >= s.slipProgress) {
+        this._triggerNaturalSlip();
         return;
       }
 
-      if (this.claw.cableLen <= 0.065) {
+      if (this.claw.cableLen <= 0.06) {
         s.phase = 'CARRY';
         s.timer = 0;
-      }
-      return;
-    }
-
-    if (s.phase === 'SLIP_FALL') {
-      this.claw.cableLen = Math.max(0.04, this.claw.cableLen - dt * 0.7);
-      if (s.grabbedItem) {
-        s.grabbedItem.fallingVel += 2.8 * dt;
-        s.grabbedItem.liftZ = Math.max(0, s.grabbedItem.liftZ - s.grabbedItem.fallingVel * dt);
-        s.grabbedItem.tilt += dt * 4.5;
-        if (s.grabbedItem.liftZ <= 0) {
-          s.grabbedItem.liftZ = 0;
-          s.grabbedItem.tilt = 0.12;
-          s.grabbedItem.nx = s.grabbedItem.homeNx;
-          s.grabbedItem.ny = s.grabbedItem.homeNy;
-          s.grabbedItem = null;
-        }
-      }
-      if (s.timer >= 1.25 && this.claw.cableLen <= 0.05) {
-        this.finishSequence();
+        this.claw.jolt = 0.05;
       }
       return;
     }
@@ -567,49 +693,101 @@ export class ClawCanvasEngine {
       const dx = this.chute.nx - this.claw.nx;
       const dy = this.chute.ny - this.claw.ny;
       const dist = Math.hypot(dx, dy);
-      const speed = 0.56;
-      if (dist > 0.025) {
+      const speed = 0.52;
+      if (dist > 0.03) {
         const vx = (dx / dist) * speed;
         const vy = (dy / dist) * speed;
         this.claw.nx += vx * dt;
         this.claw.ny += vy * dt;
-        this.claw.swayVel += -vx * 2.1;
-      } else {
+        this.claw.swayVel += -vx * 2.4 * dt * 7;
+      }
+
+      const won = Boolean(s.resolvedData && s.resolvedData.won);
+      if (s.grabbedItem) {
+        const carryWob = won ? 0.005 : 0.018;
+        s.grabbedItem.nx = this.claw.nx + s.grabOffsetNx + Math.sin(this.time * s.wobbleFreq) * carryWob;
+        s.grabbedItem.ny = this.claw.ny + s.grabOffsetNy;
+        s.grabbedItem.liftZ = 0.94;
+        s.grabbedItem.tilt = this.claw.sway * 0.45 + Math.sin(this.time * 9) * (won ? 0.06 : 0.22);
+      }
+
+      // Super convincing slip while swinging toward chute!
+      if (!won && s.slipAtCarry && !s.slipTriggered && s.timer > 0.35 && dist > 0.14) {
+        this._triggerNaturalSlip();
+        return;
+      }
+
+      if (dist <= 0.03) {
         this.claw.nx = this.chute.nx;
         this.claw.ny = this.chute.ny;
-        this.claw.open = 1;
+        this.claw.openTarget = 1.05;
         this.onSound('win');
         const chutePt = this.floorPoint(this.chute.nx, this.chute.ny);
-        this.spawnConfetti(chutePt.x, chutePt.y - 60, 62);
+        this.spawnConfetti(chutePt.x, chutePt.y - 60, 68);
         s.phase = 'DROP_INTO_CHUTE';
         s.timer = 0;
       }
-      if (s.grabbedItem) {
-        s.grabbedItem.nx = this.claw.nx;
-        s.grabbedItem.ny = this.claw.ny;
-        s.grabbedItem.liftZ = 0.96;
+      return;
+    }
+
+    if (s.phase === 'SLIP_FALL') {
+      this.claw.cableLen = Math.max(0.05, this.claw.cableLen - dt * 0.65);
+      const stillFalling = s.grabbedItem && (s.grabbedItem.falling || Math.abs(s.grabbedItem.vz) > 0.05);
+      if (s.timer >= 1.15 && !stillFalling) {
+        s.grabbedItem = null;
+        this.finishSequence();
       }
       return;
     }
 
     if (s.phase === 'DROP_INTO_CHUTE') {
       if (s.grabbedItem) {
-        s.grabbedItem.liftZ -= dt * 2.2;
-        s.grabbedItem.alpha = Math.max(0, 1 - s.timer * 1.4);
+        s.grabbedItem.liftZ -= dt * 2.4;
+        s.grabbedItem.tilt += dt * 4;
+        s.grabbedItem.alpha = Math.max(0, 1 - s.timer * 1.45);
         if (s.grabbedItem.liftZ <= -0.35) {
           s.grabbedItem.visible = false;
           s.grabbedItem = null;
         }
       }
-      if (s.timer >= 0.95) {
+      if (s.timer >= 0.98) {
+        this.finishSequence();
+      }
+      return;
+    }
+
+    if (s.phase === 'SETTLE_DELAY') {
+      if (s.timer >= 0.45) {
         this.finishSequence();
       }
     }
   }
 
+  _triggerNaturalSlip() {
+    const s = this.seq;
+    s.slipTriggered = true;
+    this.claw.openTarget = 0.78;
+    this.claw.swayVel += this.seq.wobbleDir * 2.6;
+    this.onSound('slip');
+
+    if (s.grabbedItem) {
+      const it = s.grabbedItem;
+      it.grabbed = false;
+      it.falling = true;
+      it.vz = -0.15;
+      // Lateral slip push so it tumbles away realistically & bounces where it hits!
+      it.vx = this.seq.wobbleDir * (0.14 + Math.random() * 0.14);
+      it.vy = (Math.random() - 0.5) * 0.16;
+      it.vTilt = this.seq.wobbleDir * (5 + Math.random() * 5);
+    }
+    s.phase = 'SLIP_FALL';
+    s.timer = 0;
+  }
+
   finishSequence() {
     const res = this.seq.resolvedData || { won: false, prize: null };
     this.seq.phase = 'NONE';
+    this.seq.grabbedItem = null;
     this.mode = 'RESULT';
     this.onSequenceDone(res);
   }
@@ -650,7 +828,6 @@ export class ClawCanvasEngine {
     const ch = this.canvas.height;
     ctx.clearRect(0, 0, cw, ch);
 
-    // Compute aspect-fit transform for logical 640x780 cabinet
     const scale = Math.min(cw / this.logicalW, ch / this.logicalH);
     const ox = (cw - this.logicalW * scale) / 2;
     const oy = (ch - this.logicalH * scale) / 2;
@@ -663,18 +840,16 @@ export class ClawCanvasEngine {
     this.drawInteriorBackground(ctx);
     this.drawFloorPerspective(ctx);
     this.drawChuteZone(ctx);
+    this.drawRipples(ctx);
     this.drawGantryRails(ctx);
 
-    // Sort prizes by depth (back-to-front) excluding grabbed item above others
     const grabbed = this.seq.grabbedItem;
     const sorted = this.items
       .filter((it) => it.visible && it !== grabbed)
       .sort((a, b) => a.ny - b.ny);
 
-    // Draw ground target ring shadow beneath claw during PLAYING / DESCEND
     this.drawClawShadow(ctx);
 
-    // Draw floor items behind the claw when claw is further forward, or all then claw
     for (const item of sorted) {
       if (item.ny <= this.claw.ny) this.drawPrizeItem(ctx, item);
     }
@@ -694,13 +869,12 @@ export class ClawCanvasEngine {
 
   drawCabinetShell(ctx) {
     const b = this.box;
-    // Outer translucent glass chassis
     const grad = ctx.createLinearGradient(b.left, b.top, b.right, b.bottom);
-    grad.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
+    grad.addColorStop(0, 'rgba(255, 255, 255, 0.18)');
     grad.addColorStop(0.5, 'rgba(255, 255, 255, 0.05)');
-    grad.addColorStop(1, 'rgba(255, 255, 255, 0.12)');
+    grad.addColorStop(1, 'rgba(255, 255, 255, 0.14)');
 
-    // Top light bar housing
+    // Top marquee bar
     ctx.save();
     roundRect(ctx, b.left - 18, 16, (b.right - b.left) + 36, 54, 18);
     const barGrad = ctx.createLinearGradient(b.left, 16, b.right, 70);
@@ -713,12 +887,11 @@ export class ClawCanvasEngine {
     ctx.strokeStyle = 'rgba(255,255,255,0.28)';
     ctx.stroke();
 
-    // Animated marquee LED dots along header bar
     for (let i = 0; i < 15; i++) {
       const lx = b.left + 12 + i * 36;
-      const pulse = 0.45 + 0.55 * Math.sin(this.time * 4 - i * 0.55);
+      const pulse = 0.45 + 0.55 * Math.sin(this.time * 4.2 - i * 0.55);
       ctx.beginPath();
-      ctx.arc(lx, 43, 5, 0, Math.PI * 2);
+      ctx.arc(lx, 43, 4.8, 0, Math.PI * 2);
       ctx.fillStyle = i % 2 === 0
         ? hexAlpha(this.theme.primary, 0.35 + pulse * 0.65)
         : hexAlpha(this.theme.accent, 0.35 + pulse * 0.65);
@@ -726,7 +899,7 @@ export class ClawCanvasEngine {
     }
     ctx.restore();
 
-    // Main cabinet border
+    // Main cabinet frame
     ctx.save();
     roundRect(ctx, b.left - 10, b.top - 4, (b.right - b.left) + 20, (b.bottom - b.top) + 18, 22);
     ctx.fillStyle = 'rgba(6, 10, 26, 0.62)';
@@ -745,31 +918,6 @@ export class ClawCanvasEngine {
     ctx.strokeStyle = 'rgba(255,255,255,0.24)';
     ctx.lineWidth = 1.6;
     ctx.stroke();
-
-    // Dispenser flap graphic on pedestal
-    roundRect(ctx, b.left + 28, b.bottom + 20, 152, 38, 10);
-    ctx.fillStyle = 'rgba(0,0,0,0.48)';
-    ctx.fill();
-    ctx.strokeStyle = hexAlpha(this.theme.primary, 0.48);
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.fillStyle = 'rgba(255,255,255,0.65)';
-    ctx.font = '700 11px "Space Grotesk", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('PRIZE DISPENSER', b.left + 104, b.bottom + 43);
-
-    // Subtle status light strip on right of pedestal
-    const stColor = this.mode === 'PLAYING' ? '#34D399'
-      : this.mode === 'SEQUENCE' ? this.theme.accent
-      : this.theme.primary;
-    roundRect(ctx, b.right - 148, b.bottom + 31, 114, 16, 8);
-    ctx.fillStyle = hexAlpha(stColor, 0.25);
-    ctx.fill();
-    ctx.strokeStyle = hexAlpha(stColor, 0.85);
-    ctx.stroke();
-    ctx.fillStyle = stColor;
-    ctx.font = '700 10px "JetBrains Mono", monospace';
-    ctx.fillText(this.mode === 'SEQUENCE' ? 'GRABBING...' : this.mode, b.right - 91, b.bottom + 43);
     ctx.restore();
   }
 
@@ -781,14 +929,13 @@ export class ClawCanvasEngine {
 
     const bgImg = this.getImage(this.assets.background_layer);
     if (bgImg) {
-      // Cover fit
       const bw = b.right - b.left;
       const bh = b.bottom - b.top;
       const ratio = Math.max(bw / bgImg.width, bh / bgImg.height);
       const dw = bgImg.width * ratio;
       const dh = bgImg.height * ratio;
       ctx.drawImage(bgImg, b.left + (bw - dw) / 2, b.top + (bh - dh) / 2, dw, dh);
-      ctx.fillStyle = 'rgba(6, 10, 26, 0.24)';
+      ctx.fillStyle = 'rgba(6, 10, 26, 0.22)';
       ctx.fillRect(b.left, b.top, bw, bh);
     } else {
       const bg = ctx.createLinearGradient(0, b.top, 0, b.bottom);
@@ -798,21 +945,19 @@ export class ClawCanvasEngine {
       ctx.fillStyle = bg;
       ctx.fillRect(b.left, b.top, b.right - b.left, b.bottom - b.top);
 
-      // Vertical neon light strips inside cabinet walls
-      const leftGlow = ctx.createLinearGradient(b.left, 0, b.left + 80, 0);
+      const leftGlow = ctx.createLinearGradient(b.left, 0, b.left + 90, 0);
       leftGlow.addColorStop(0, hexAlpha(this.theme.primary, 0.28));
       leftGlow.addColorStop(1, 'transparent');
       ctx.fillStyle = leftGlow;
-      ctx.fillRect(b.left, b.top, 80, b.bottom - b.top);
+      ctx.fillRect(b.left, b.top, 90, b.bottom - b.top);
 
-      const rightGlow = ctx.createLinearGradient(b.right - 80, 0, b.right, 0);
+      const rightGlow = ctx.createLinearGradient(b.right - 90, 0, b.right, 0);
       rightGlow.addColorStop(0, 'transparent');
       rightGlow.addColorStop(1, hexAlpha(this.theme.secondary, 0.28));
       ctx.fillStyle = rightGlow;
-      ctx.fillRect(b.right - 80, b.top, 80, b.bottom - b.top);
+      ctx.fillRect(b.right - 90, b.top, 90, b.bottom - b.top);
 
-      // Subtle architectural perspective back grid lines
-      ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.045)';
       ctx.lineWidth = 1;
       for (let i = 0; i <= 6; i++) {
         const x = b.left + 48 + i * ((b.right - b.left - 96) / 6);
@@ -829,7 +974,6 @@ export class ClawCanvasEngine {
       }
     }
 
-    // Back wall corner bevels
     ctx.strokeStyle = 'rgba(255,255,255,0.12)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -838,7 +982,6 @@ export class ClawCanvasEngine {
     ctx.moveTo(b.right, b.top);
     ctx.lineTo(b.right - 58, b.floorTop);
     ctx.stroke();
-
     ctx.restore();
   }
 
@@ -855,12 +998,11 @@ export class ClawCanvasEngine {
     const fg = ctx.createLinearGradient(0, b.floorTop, 0, b.bottom);
     fg.addColorStop(0, 'rgba(255,255,255,0.09)');
     fg.addColorStop(0.55, hexAlpha(this.theme.secondary, 0.14));
-    fg.addColorStop(1, 'rgba(4,8,20,0.65)');
+    fg.addColorStop(1, 'rgba(4,8,20,0.68)');
     ctx.fillStyle = fg;
     ctx.fill();
 
-    // Subtle floor grid
-    ctx.strokeStyle = hexAlpha(this.theme.primary, 0.15);
+    ctx.strokeStyle = hexAlpha(this.theme.primary, 0.13);
     ctx.lineWidth = 1;
     for (let i = 0; i <= 5; i++) {
       const ny = i / 5;
@@ -895,7 +1037,6 @@ export class ClawCanvasEngine {
       const h = (chuteImg.height / chuteImg.width) * w;
       ctx.drawImage(chuteImg, -w / 2, -h * 0.65, w, h);
     } else {
-      // Glowing recessed chute well
       ctx.beginPath();
       ctx.moveTo(-64, -36);
       ctx.lineTo(54, -36);
@@ -904,14 +1045,13 @@ export class ClawCanvasEngine {
       ctx.closePath();
       const g = ctx.createLinearGradient(0, -36, 0, 26);
       g.addColorStop(0, '#02040A');
-      g.addColorStop(1, 'rgba(6, 12, 30, 0.92)');
+      g.addColorStop(1, 'rgba(6, 12, 30, 0.94)');
       ctx.fillStyle = g;
       ctx.fill();
       ctx.lineWidth = 3;
-      ctx.strokeStyle = hexAlpha(this.theme.primary, 0.7);
+      ctx.strokeStyle = hexAlpha(this.theme.primary, 0.72);
       ctx.stroke();
 
-      // Side glass walls of chute
       ctx.fillStyle = hexAlpha(this.theme.primary, 0.14);
       ctx.beginPath();
       ctx.moveTo(54, -36);
@@ -933,15 +1073,31 @@ export class ClawCanvasEngine {
     ctx.restore();
   }
 
+  drawRipples(ctx) {
+    ctx.save();
+    for (const rp of this.ripples) {
+      const t = rp.life / rp.maxLife;
+      const rad = rp.r + (rp.maxR - rp.r) * (1 - Math.pow(1 - t, 3));
+      ctx.save();
+      ctx.translate(rp.x, rp.y);
+      ctx.scale(1, 0.42);
+      ctx.strokeStyle = hexAlpha(rp.color, (1 - t) * 0.65);
+      ctx.lineWidth = 3 * (1 - t);
+      ctx.beginPath();
+      ctx.arc(0, 0, rad, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
   drawGantryRails(ctx) {
-    const b = this.box;
     const gFront = this.gantryPoint(this.claw.nx, this.claw.ny);
     const leftEdge = this.gantryPoint(0, this.claw.ny);
     const rightEdge = this.gantryPoint(1, this.claw.ny);
 
     ctx.save();
-    // Side depth rails
-    ctx.strokeStyle = 'rgba(220, 235, 255, 0.32)';
+    ctx.strokeStyle = 'rgba(220, 235, 255, 0.34)';
     ctx.lineWidth = 6;
     ctx.lineCap = 'round';
     const bl = this.gantryPoint(0, 0);
@@ -955,7 +1111,6 @@ export class ClawCanvasEngine {
     ctx.lineTo(fr.x, fr.y);
     ctx.stroke();
 
-    // Moving cross bridge rail (tracks Y depth)
     ctx.strokeStyle = 'rgba(255,255,255,0.52)';
     ctx.lineWidth = 8;
     ctx.beginPath();
@@ -963,7 +1118,6 @@ export class ClawCanvasEngine {
     ctx.lineTo(rightEdge.x + 10, gFront.y);
     ctx.stroke();
 
-    // Inner glowing rail accent
     ctx.strokeStyle = hexAlpha(this.theme.primary, 0.72);
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -982,7 +1136,7 @@ export class ClawCanvasEngine {
     ctx.translate(fp.x, fp.y);
     ctx.scale(1, 0.42);
     const grad = ctx.createRadialGradient(0, 0, 2, 0, 0, rad);
-    grad.addColorStop(0, 'rgba(0,0,0,0.56)');
+    grad.addColorStop(0, 'rgba(0,0,0,0.58)');
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
@@ -992,18 +1146,16 @@ export class ClawCanvasEngine {
     if (isPlaying) {
       const target = this.evaluateGrabTarget(this.claw.nx, this.claw.ny);
       if (target.hit) {
-        // Locked on a prize ball! Crisp glowing green aim ring
-        ctx.strokeStyle = `rgba(52, 211, 153, ${0.8 + Math.sin(this.time * 10) * 0.2})`;
-        ctx.lineWidth = 4;
+        ctx.strokeStyle = `rgba(52, 211, 153, ${0.82 + Math.sin(this.time * 10) * 0.18})`;
+        ctx.lineWidth = 4.2;
         ctx.setLineDash([]);
       } else {
-        // Empty space or drop chute — subtle dashed cyan ring
-        ctx.strokeStyle = hexAlpha(this.theme.primary, 0.5);
+        ctx.strokeStyle = hexAlpha(this.theme.primary, 0.52);
         ctx.lineWidth = 2.5;
         ctx.setLineDash([6, 6]);
       }
       ctx.beginPath();
-      ctx.arc(0, 0, rad * 0.82, 0, Math.PI * 2);
+      ctx.arc(0, 0, rad * 0.84, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -1014,76 +1166,87 @@ export class ClawCanvasEngine {
     const gp = this.gantryPoint(this.claw.nx, this.claw.ny);
     const fp = this.floorPoint(this.claw.nx, this.claw.ny);
     const maxDrop = fp.y - gp.y - 44 * fp.scale;
-    const cableDrop = 24 + Math.max(0, this.claw.cableLen) * Math.max(40, maxDrop);
+    const bounce = this.claw.recoil * 120 - this.claw.jolt * 90;
+    const cableDrop = 24 + Math.max(0, this.claw.cableLen) * Math.max(40, maxDrop) + bounce;
 
-    const swayAngle = Math.max(-0.22, Math.min(0.22, this.claw.sway * 0.085));
+    const swayAngle = Math.max(-0.26, Math.min(0.26, this.claw.sway * 0.095));
     const headX = gp.x + Math.sin(swayAngle) * cableDrop * 0.45;
     const headY = gp.y + Math.cos(swayAngle) * cableDrop;
 
     ctx.save();
-    // Trolley carriage on rail
-    roundRect(ctx, gp.x - 24 * gp.scale, gp.y - 14 * gp.scale, 48 * gp.scale, 26 * gp.scale, 8);
-    ctx.fillStyle = 'rgba(20, 28, 52, 0.92)';
+    // Trolley carriage
+    roundRect(ctx, gp.x - 25 * gp.scale, gp.y - 14 * gp.scale, 50 * gp.scale, 26 * gp.scale, 8);
+    ctx.fillStyle = 'rgba(20, 28, 52, 0.94)';
     ctx.fill();
     ctx.lineWidth = 2;
-    ctx.strokeStyle = hexAlpha(this.theme.primary, 0.85);
+    ctx.strokeStyle = hexAlpha(this.theme.primary, 0.86);
     ctx.stroke();
 
-    // Steel cable
+    // Steel cable with slight dynamic curve when swinging
+    const ctrlX = (gp.x + headX) / 2 - Math.sin(swayAngle) * 16;
+    const ctrlY = (gp.y + headY) / 2;
     ctx.strokeStyle = '#DCE6F7';
     ctx.lineWidth = 3.2;
     ctx.beginPath();
     ctx.moveTo(gp.x, gp.y + 8 * gp.scale);
-    ctx.lineTo(headX, headY);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, headX, headY);
     ctx.stroke();
 
-    // Grabbed item hangs right inside the prongs
+    // Grabbed item hangs inside the prongs with authentic offset wobble
     if (grabbedItem) {
-      this.drawPrizeItem(ctx, grabbedItem, { x: headX, y: headY + 42 * fp.scale, scale: fp.scale });
+      const ox = (grabbedItem.nx - this.claw.nx) * 260 * fp.scale;
+      this.drawPrizeItem(ctx, grabbedItem, { x: headX + ox * 0.45, y: headY + 42 * fp.scale, scale: fp.scale });
     }
 
-    // Claw head + arms rotated with sway
     ctx.translate(headX, headY);
-    ctx.rotate(swayAngle * 0.65);
-    const s = 0.85 + fp.depth * 0.22;
+    ctx.rotate(swayAngle * 0.72);
+    const s = 0.86 + fp.depth * 0.22;
     ctx.scale(s, s);
 
     const armImg = this.getImage(this.assets.claw_arm);
     if (armImg) {
-      const aw = 82;
+      const aw = 84;
       const ah = (armImg.height / armImg.width) * aw;
       ctx.drawImage(armImg, -aw / 2, 4, aw, ah);
     } else {
-      // Articulated 3-prong mechanical claw (metallic glass vector)
-      const spread = 0.24 + this.claw.open * 0.52;
+      const spread = 0.22 + this.claw.open * 0.52;
       const drawProng = (side) => {
         ctx.save();
-        ctx.translate(side * 10, 12);
+        ctx.translate(side * 11, 11);
         ctx.rotate(side * spread);
+
+        // Hinged pivot joint rivet
+        ctx.fillStyle = '#94A3B8';
+        ctx.beginPath();
+        ctx.arc(0, 0, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Outer metallic arm
         ctx.strokeStyle = '#E2E8F0';
         ctx.lineWidth = 6.5;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.beginPath();
         ctx.moveTo(0, 0);
-        ctx.lineTo(side * 22, 24);
+        ctx.lineTo(side * 24, 24);
         ctx.lineTo(side * 10, 52);
         ctx.stroke();
 
-        // Neon grip edge
-        ctx.strokeStyle = hexAlpha(this.theme.primary, 0.8);
-        ctx.lineWidth = 2;
+        // Rubber grip tip
+        ctx.strokeStyle = hexAlpha(this.theme.primary, 0.88);
+        ctx.lineWidth = 3.2;
         ctx.beginPath();
-        ctx.moveTo(side * 19, 25);
-        ctx.lineTo(side * 8, 49);
+        ctx.moveTo(side * 18, 28);
+        ctx.lineTo(side * 8, 50);
         ctx.stroke();
         ctx.restore();
       };
 
-      // Center rear prong
+      // Rear center prong
       ctx.save();
       ctx.strokeStyle = 'rgba(180,196,225,0.55)';
       ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(0, 12);
       ctx.lineTo(0, 48 + (1 - this.claw.open) * 6);
@@ -1094,28 +1257,27 @@ export class ClawCanvasEngine {
       drawProng(1);
     }
 
-    // Claw motor head housing
+    // Claw head housing
     const headImg = this.getImage(this.assets.claw_head);
     if (headImg) {
-      const hw = 68;
+      const hw = 70;
       const hh = (headImg.height / headImg.width) * hw;
       ctx.drawImage(headImg, -hw / 2, -hh * 0.5, hw, hh);
     } else {
-      roundRect(ctx, -22, -12, 44, 28, 10);
-      const hg = ctx.createLinearGradient(-22, -12, 22, 16);
+      roundRect(ctx, -23, -12, 46, 28, 10);
+      const hg = ctx.createLinearGradient(-23, -12, 23, 16);
       hg.addColorStop(0, '#F1F5F9');
       hg.addColorStop(0.55, '#64748B');
       hg.addColorStop(1, '#334155');
       ctx.fillStyle = hg;
       ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.65)';
       ctx.lineWidth = 1.6;
       ctx.stroke();
 
-      // Core LED indicator
       ctx.beginPath();
       ctx.arc(0, 2, 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = this.seq.phase === 'GRAB' || this.seq.phase === 'CARRY' ? this.theme.accent : this.theme.primary;
+      ctx.fillStyle = this.seq.phase === 'CLAMP' || this.seq.phase === 'CARRY' ? this.theme.accent : this.theme.primary;
       ctx.shadowColor = ctx.fillStyle;
       ctx.shadowBlur = 12;
       ctx.fill();
@@ -1130,18 +1292,18 @@ export class ClawCanvasEngine {
     const x = overridePos ? overridePos.x : fp.x;
     const baseY = overridePos ? overridePos.y : fp.y - item.liftZ * 260;
     const sc = overridePos ? overridePos.scale : fp.scale;
-    const r = 27 * sc;
+    const r = (25 + (item.radN - 0.068) * 140) * sc;
 
     ctx.save();
     ctx.globalAlpha = item.alpha;
 
-    // Ground drop shadow (shrinks when lifted)
+    // Ground contact shadow (shrinks when lifted high!)
     if (!overridePos) {
-      const shScale = Math.max(0.35, 1 - item.liftZ * 0.65);
+      const shScale = Math.max(0.32, 1 - item.liftZ * 0.68);
       ctx.save();
       ctx.translate(fp.x, fp.y + 4);
       ctx.scale(1, 0.36);
-      ctx.fillStyle = `rgba(0,0,0,${0.46 * shScale})`;
+      ctx.fillStyle = `rgba(0,0,0,${0.48 * shScale})`;
       ctx.beginPath();
       ctx.arc(0, 0, r * shScale, 0, Math.PI * 2);
       ctx.fill();
@@ -1149,61 +1311,64 @@ export class ClawCanvasEngine {
     }
 
     ctx.translate(x, baseY - r * 0.72);
+    // Natural squash-and-stretch on landing bounce
+    const sq = Math.max(0, Math.min(0.26, item.squash || 0));
+    ctx.scale(1 + sq * 0.7, 1 - sq * 0.7);
     ctx.rotate(item.tilt || 0);
 
     const img = this.getImage(item.image_url);
     if (img) {
-      // Custom prize sprite inside soft glowing capsule aura
       ctx.beginPath();
-      ctx.arc(0, 0, r * 1.05, 0, Math.PI * 2);
+      ctx.arc(0, 0, r * 1.04, 0, Math.PI * 2);
       ctx.fillStyle = hexAlpha(item.color, 0.16);
       ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = hexAlpha(item.color, 0.55);
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = hexAlpha(item.color, 0.58);
       ctx.stroke();
 
-      const size = r * 1.85;
+      const size = r * 1.86;
       ctx.drawImage(img, -size / 2, -size / 2, size, size);
     } else {
-      // Stylish glassmorphism gacha capsule orb
-      const grad = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r);
+      // Glossy 3D-feel glass gacha capsule orb
+      const grad = ctx.createRadialGradient(-r * 0.32, -r * 0.38, r * 0.08, 0, 0, r);
       grad.addColorStop(0, '#FFFFFF');
-      grad.addColorStop(0.38, hexAlpha(item.color, 0.92));
-      grad.addColorStop(1, hexAlpha(item.color, 0.32));
+      grad.addColorStop(0.34, hexAlpha(item.color, 0.94));
+      grad.addColorStop(1, hexAlpha(item.color, 0.36));
 
       ctx.beginPath();
       ctx.arc(0, 0, r, 0, Math.PI * 2);
       ctx.fillStyle = grad;
       ctx.fill();
       ctx.lineWidth = 2;
-      ctx.strokeStyle = 'rgba(255,255,255,0.62)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.68)';
       ctx.stroke();
 
-      // Lower translucent glass dome split
+      // Lower translucent shell half
       ctx.beginPath();
       ctx.arc(0, 0, r, 0, Math.PI);
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
       ctx.fill();
 
-      // Middle capsule rim
-      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+      // Center capsule seam
+      ctx.strokeStyle = 'rgba(255,255,255,0.78)';
       ctx.lineWidth = 2.2;
       ctx.beginPath();
       ctx.moveTo(-r + 1, 0);
       ctx.lineTo(r - 1, 0);
       ctx.stroke();
 
-      // Center tier emblem
+      // Emblem letter / grand star
       ctx.fillStyle = '#06101F';
       ctx.font = `800 ${Math.max(10, Math.round(r * 0.52))}px "Space Grotesk", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(item.value_tier >= 5 ? '★' : item.name.slice(0, 1).toUpperCase(), 0, -r * 0.02);
 
-      // Specular glass highlight arc
+      // Moving specular highlight glint
+      const glint = 0.72 + Math.sin(this.time * 2.2 + (item.glintPhase || 0)) * 0.22;
       ctx.beginPath();
       ctx.arc(-r * 0.28, -r * 0.32, r * 0.28, Math.PI * 1.05, Math.PI * 1.75);
-      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      ctx.strokeStyle = `rgba(255,255,255,${glint})`;
       ctx.lineWidth = 2.8;
       ctx.stroke();
     }
@@ -1231,7 +1396,6 @@ export class ClawCanvasEngine {
     roundRect(ctx, b.left, b.top, b.right - b.left, b.bottom - b.top, 18);
     ctx.clip();
 
-    // Diagonal crystal glass sheen
     ctx.fillStyle = 'rgba(255, 255, 255, 0.045)';
     ctx.beginPath();
     ctx.moveTo(b.left + 40, b.top);
@@ -1241,7 +1405,7 @@ export class ClawCanvasEngine {
     ctx.closePath();
     ctx.fill();
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.028)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
     ctx.beginPath();
     ctx.moveTo(b.left + 185, b.top);
     ctx.lineTo(b.left + 225, b.top);

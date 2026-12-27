@@ -1,15 +1,16 @@
 /**
- * Cross-browser auto-fullscreen helper (Chrome, Edge, Firefox, Safari, Android TV Browser).
- * Attempts fullscreen immediately on load (works on kiosk/PWA/WebView) and on the
- * very first user interaction / TV remote keypress (required by standard browser policies).
+ * Cross-browser auto-fullscreen helper (Chrome Android, Safari, Firefox, Edge, Android TV).
+ * Note: Chrome Android only permits requestFullscreen() during trusted activation events
+ * (click / touchend / keydown) — NOT on page load or pointerdown.
  */
 
-function isFullscreenActive() {
+export function isFullscreenActive() {
   return Boolean(
     document.fullscreenElement ||
     document.webkitFullscreenElement ||
     document.mozFullScreenElement ||
-    document.msFullscreenElement
+    document.msFullscreenElement ||
+    (window.matchMedia && window.matchMedia('(display-mode: fullscreen)').matches)
   );
 }
 
@@ -44,26 +45,33 @@ export function requestAppFullscreen() {
   }
 }
 
-export function enableAutoFullscreen() {
-  // 1) Try immediately on load (works in kiosk browsers, PWAs, Android TV WebViews)
-  requestAppFullscreen();
-
-  // 2) Fallback: trigger automatically on first tap, click, touch, or TV remote key
-  const onInteract = () => {
-    if (!isFullscreenActive()) {
-      requestAppFullscreen();
-    }
+export function enableAutoFullscreen(onChange = null) {
+  const notify = () => {
+    if (typeof onChange === 'function') onChange(isFullscreenActive());
   };
 
-  window.addEventListener('pointerdown', onInteract, { passive: true });
-  window.addEventListener('touchstart', onInteract, { passive: true });
-  window.addEventListener('keydown', onInteract, { passive: true });
-  window.addEventListener('click', onInteract, { passive: true });
+  // 1) Try immediately on load (succeeds in kiosk/PWA/WebView environments)
+  requestAppFullscreen().then(notify);
 
-  // 3) Re-attempt after visibility returns (e.g., switching tabs/apps on Android TV)
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !isFullscreenActive()) {
-      requestAppFullscreen();
+  // 2) Trusted user-activation events supported by Chrome Android (click, touchend, keydown)
+  const onActivate = () => {
+    if (!isFullscreenActive()) {
+      requestAppFullscreen().then(notify);
     }
+  };
+  window.addEventListener('click', onActivate, { passive: true });
+  window.addEventListener('touchend', onActivate, { passive: true });
+  window.addEventListener('keydown', onActivate, { passive: true });
+
+  // 3) Sync UI whenever fullscreen state changes
+  ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange'].forEach((evt) => {
+    document.addEventListener(evt, notify);
   });
+
+  // 4) Re-check on tab return
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) notify();
+  });
+
+  notify();
 }
