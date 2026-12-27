@@ -13,7 +13,7 @@ import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
 import { enableAutoFullscreen, requestAppFullscreen } from '../services/fullscreen.js';
 import { ControllerRealtimeClient } from '../services/realtimeLink.js';
-import { FirebaseControllerClient, normalizeRtdbUrl } from '../services/firebaseRealtime.js';
+import { FirebaseControllerClient, normalizeRtdbUrl } from '../services/firebaseRealtime.js?v=4';
 import { escapeHtml, formatTimer } from '../utils/format.js';
 
 const el = {

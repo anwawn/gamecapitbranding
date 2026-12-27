@@ -13,8 +13,8 @@ import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
 import { enableAutoFullscreen, requestAppFullscreen } from '../services/fullscreen.js';
 import { BoothRealtimeHost } from '../services/realtimeLink.js';
-import { FirebaseBoothStream, normalizeRtdbUrl } from '../services/firebaseRealtime.js';
-import { ClawCanvasEngine } from '../components/clawCanvas.js';
+import { FirebaseBoothStream, normalizeRtdbUrl } from '../services/firebaseRealtime.js?v=4';
+import { ClawCanvasEngine } from '../components/clawCanvas.js?v=4';
 import { renderQRSvg } from '../utils/qrcode.js';
 import { escapeHtml, formatTimer, tierColor } from '../utils/format.js';
 

@@ -79,7 +79,8 @@ export class FirebaseBoothStream {
           }
 
           if (!data || typeof data !== 'object') return;
-          const id = data.id ? String(data.id) : '';
+          // Accept BOTH new unique 'id' AND legacy numeric 'seq' (zero drop during rollout)
+          const id = data.id ? String(data.id) : (data.seq !== undefined ? `seq-${data.seq}` : '');
           if (id && id === this.lastId) return;
           if (id) this.lastId = id;
           this.onControl(data);
