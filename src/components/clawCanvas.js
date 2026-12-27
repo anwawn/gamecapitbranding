@@ -276,10 +276,10 @@ export class ClawCanvasEngine {
   }
 
   /**
-   * Perform a crisp, bounded single-step move (used on quick taps & slow fallback sync).
-   * Guarantees the claw NEVER flies from edge to edge due to network latency.
+   * Perform a crisp, fine-grained single-step move (~40% of a capsule width).
+   * Guarantees smooth gentle control & zero edge-to-edge runaway.
    */
-  nudgeStep(dir, stepX = 0.085, stepY = 0.075) {
+  nudgeStep(dir, stepX = 0.048, stepY = 0.042) {
     const clean = String(dir || 'NONE').toUpperCase();
     if (clean === 'NONE' || this.mode !== 'PLAYING') return;
     const baseNx = this.nudgeTarget ? this.nudgeTarget.nx : this.claw.nx;
@@ -588,9 +588,9 @@ export class ClawCanvasEngine {
           this.claw.vx *= 0.4;
           this.claw.vy *= 0.4;
         } else {
-          const maxStepSpeed = 0.42;
-          const vx = Math.max(-maxStepSpeed, Math.min(maxStepSpeed, dx * 9));
-          const vy = Math.max(-maxStepSpeed, Math.min(maxStepSpeed, dy * 9));
+          const maxStepSpeed = 0.30;
+          const vx = Math.max(-maxStepSpeed, Math.min(maxStepSpeed, dx * 8.5));
+          const vy = Math.max(-maxStepSpeed, Math.min(maxStepSpeed, dy * 8.5));
           this.claw.vx += (vx - this.claw.vx) * Math.min(1, dt * 16);
           this.claw.vy += (vy - this.claw.vy) * Math.min(1, dt * 16);
           this.claw.nx = Math.max(0.09, Math.min(0.91, this.claw.nx + this.claw.vx * dt));

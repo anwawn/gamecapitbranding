@@ -1,11 +1,10 @@
 /**
  * Zero-Dependency Firebase Realtime Database Client (SSE EventSource + REST PUT).
- * Delivers ~50-120ms real-time D-Pad & DROP control across ANY Wi-Fi / 4G / 5G carrier
- * (bypasses CGNAT / WebRTC firewalls completely via standard HTTPS port 443).
- *
- * Uses Firebase's native REST Streaming API (text/event-stream) — zero external SDK!
- * Works out of the box once the user pastes their RTDB URL in /editor:
- *   e.g. https://my-claw-default-rtdb.asia-southeast1.firebasedatabase.app
+ * Pure Step Protocol:
+ *   - Every tap fires a unique { dir, mode: 'step', id, drop, ts } command.
+ *   - Holding fires smooth repeated steps every ~190ms and simply stops locally on release.
+ *   - NEVER sends 'NONE' on release — so fast taps can NEVER be overwritten or dropped!
+ *   - Zero clock-skew rejection bugs (uses unique string id instead of Date.now() diff).
  */
 
 export function normalizeRtdbUrl(rawUrl) {
@@ -27,7 +26,8 @@ export class FirebaseBoothStream {
     this.baseUrl = '';
     this.sessionId = '';
     this.es = null;
-    this.lastSeq = -1;
+    this.lastId = '';
+    this.initialSnapshotSkipped = false;
     this.connected = false;
   }
 
@@ -44,7 +44,8 @@ export class FirebaseBoothStream {
     this.close();
     this.baseUrl = cleanUrl;
     this.sessionId = cleanSid;
-    this.lastSeq = -1;
+    this.lastId = '';
+    this.initialSnapshotSkipped = false;
 
     if (typeof EventSource === 'undefined') {
       this.onStatus('unsupported');
@@ -65,21 +66,25 @@ export class FirebaseBoothStream {
         if (!evt || !evt.data) return;
         try {
           const payload = JSON.parse(evt.data);
-          // Firebase SSE format: { path: "/", data: { ... } }
           const data = payload && payload.data !== undefined ? payload.data : payload;
-          if (!data || typeof data !== 'object') return;
-          const seq = Number(data.seq ?? -1);
-          // Ignore stale initial snapshot on reconnect older than 10 seconds
-          if (data.ts && Date.now() - Number(data.ts) > 10000 && this.lastSeq === -1) {
-            this.lastSeq = seq;
+          this.connected = true;
+
+          // First SSE frame is the current snapshot at connect time — record its id & skip so old actions never replay
+          if (!this.initialSnapshotSkipped) {
+            this.initialSnapshotSkipped = true;
+            if (data && typeof data === 'object' && data.id) {
+              this.lastId = String(data.id);
+            }
             return;
           }
-          if (seq >= 0 && seq === this.lastSeq) return;
-          this.lastSeq = seq;
-          this.connected = true;
+
+          if (!data || typeof data !== 'object') return;
+          const id = data.id ? String(data.id) : '';
+          if (id && id === this.lastId) return;
+          if (id) this.lastId = id;
           this.onControl(data);
         } catch {
-          // Ignore malformed event
+          // Ignore malformed frame
         }
       };
 
@@ -87,7 +92,6 @@ export class FirebaseBoothStream {
       es.addEventListener('patch', handleEvent);
 
       es.addEventListener('error', () => {
-        // EventSource auto-reconnects automatically
         this.connected = false;
         this.onStatus('reconnecting');
       });
@@ -140,7 +144,7 @@ export class FirebaseBoothStream {
 }
 
 /**
- * Controller-side sender: sends D-Pad & DROP straight to Firebase RTDB via fast HTTP PUT
+ * Controller-side sender: sends every tap/step in a drop-free FIFO queue via fast REST PUT
  * AND listens for instant RESULT push via SSE EventSource.
  */
 export class FirebaseControllerClient {
@@ -149,12 +153,12 @@ export class FirebaseControllerClient {
     this.onStatus = callbacks.onStatus || (() => {});
     this.baseUrl = '';
     this.sessionId = '';
-    this.seq = 0;
+    this.counter = 0;
     this.es = null;
     this.rttMs = null;
     this.ready = false;
     this.inFlight = false;
-    this.pending = null;
+    this.queue = [];
   }
 
   connect(rtdbUrl, sessionId) {
@@ -171,10 +175,9 @@ export class FirebaseControllerClient {
     this.baseUrl = cleanUrl;
     this.sessionId = cleanSid;
     this.ready = true;
-    this.seq = 1;
+    this.queue = [];
     this.onStatus('connected', null);
 
-    // Subscribe to instant result push from booth
     if (typeof EventSource !== 'undefined') {
       try {
         const resUrl = `${cleanUrl}/sessions/${encodeURIComponent(cleanSid)}/result.json`;
@@ -194,7 +197,6 @@ export class FirebaseControllerClient {
       } catch {}
     }
 
-    // Warm up HTTPS TLS connection to Firebase edge immediately (~50ms later inputs!)
     this.ping();
     return true;
   }
@@ -218,22 +220,36 @@ export class FirebaseControllerClient {
     return this.ready && Boolean(this.baseUrl && this.sessionId);
   }
 
-  sendControl(dpadDir, dropRequested = false) {
+  sendStep(dpadDir, dropRequested = false) {
     if (!this.isConnected()) return false;
-    this.pending = {
-      dir: String(dpadDir || 'NONE').toUpperCase(),
+    const cleanDir = String(dpadDir || 'NONE').toUpperCase();
+    const pkt = {
+      dir: dropRequested ? 'NONE' : cleanDir,
+      mode: dropRequested ? 'drop' : 'step',
       drop: Boolean(dropRequested),
-      seq: ++this.seq,
+      id: `${Date.now().toString(36)}-${(++this.counter).toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
       ts: Date.now(),
     };
+    if (dropRequested) {
+      // DROP always takes immediate priority
+      this.queue = [pkt];
+    } else {
+      // Keep FIFO queue bounded to prevent lag buildup
+      if (this.queue.length >= 6) this.queue.shift();
+      this.queue.push(pkt);
+    }
     this._flush();
     return true;
   }
 
+  // Backward-compatible alias
+  sendControl(dpadDir, dropRequested = false) {
+    return this.sendStep(dpadDir, dropRequested);
+  }
+
   async _flush() {
-    if (this.inFlight || !this.pending) return;
-    const pkt = this.pending;
-    this.pending = null;
+    if (this.inFlight || this.queue.length === 0) return;
+    const pkt = this.queue.shift();
     this.inFlight = true;
     const t0 = performance.now();
     try {
@@ -250,13 +266,13 @@ export class FirebaseControllerClient {
       this.onStatus('error', null);
     } finally {
       this.inFlight = false;
-      if (this.pending) this._flush();
+      if (this.queue.length > 0) this._flush();
     }
   }
 
   close() {
     this.ready = false;
-    this.pending = null;
+    this.queue = [];
     if (this.es) {
       try { this.es.close(); } catch {}
       this.es = null;

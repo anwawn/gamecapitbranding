@@ -284,12 +284,12 @@ function stopHoldBeat() {
 function sendDirection(dir) {
   if (state.phase !== 'PLAYING' || state.dropSent) return;
   const clean = String(dir || 'NONE').toUpperCase();
-  if (clean === state.currentDir) return;
-  state.currentDir = clean;
-  stopHoldBeat();
 
-  const fast = getActiveFastLink();
+  // Release button: stop hold repeat locally. NEVER send 'NONE' (prevents overwriting quick taps!)
   if (clean === 'NONE') {
+    stopHoldBeat();
+    state.currentDir = 'NONE';
+    const fast = getActiveFastLink();
     if (fast) {
       const rtt = fast.client.rttMs;
       const prefix = fast.kind === 'firebase' ? 'FAST' : 'LIVE';
@@ -299,37 +299,45 @@ function sendDirection(dir) {
       el.ctrlDirLabel.textContent = 'STEP MODE';
       el.ctrlDirLabel.style.color = 'var(--primary)';
     }
-  } else {
-    el.ctrlDirLabel.textContent = DIR_LABELS[clean] || 'STANDBY';
-    el.ctrlDirLabel.style.color = 'var(--primary)';
+    document.querySelectorAll('.dpad-btn').forEach((btn) => btn.classList.remove('active'));
+    return;
   }
+
+  if (clean === state.currentDir) return;
+  state.currentDir = clean;
+  stopHoldBeat();
+
+  el.ctrlDirLabel.textContent = DIR_LABELS[clean] || 'STEP';
+  el.ctrlDirLabel.style.color = 'var(--primary)';
   document.querySelectorAll('.dpad-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.dir === clean);
   });
 
-  if (clean !== 'NONE') navigator.vibrate?.(12);
+  navigator.vibrate?.(12);
 
-  if (fast) {
-    // Ultra-fast Firebase RTDB (~50-120ms) or WebRTC P2P (~25-60ms) + 180ms hold watchdog heartbeat
-    fast.client.sendControl(clean, false);
-    if (clean !== 'NONE') {
-      holdBeatTimer = setInterval(() => {
-        const cur = getActiveFastLink();
-        if (state.phase === 'PLAYING' && !state.dropSent && state.currentDir === clean && cur) {
-          cur.client.sendControl(clean, false);
-        } else {
-          stopHoldBeat();
-        }
-      }, 180);
+  const emitOneStep = () => {
+    const fast = getActiveFastLink();
+    if (fast) {
+      fast.client.sendStep ? fast.client.sendStep(clean, false) : fast.client.sendControl(clean, false);
+      return true;
     }
-    return;
-  }
-
-  // Fallback GAS HTTP mode: send ONLY discrete directional steps (NEVER send a delayed 'NONE' that floods the queue!)
-  if (clean !== 'NONE') {
     pendingDir = clean;
     flushInputQueue();
-  }
+    return false;
+  };
+
+  // 1) Fire crisp single step immediately on press
+  const usedFast = emitOneStep();
+
+  // 2) If user keeps holding button, repeat gentle step smoothly (faster on Firebase/WebRTC, slower on GAS)
+  const repeatMs = usedFast ? 190 : 650;
+  holdBeatTimer = setInterval(() => {
+    if (state.phase === 'PLAYING' && !state.dropSent && state.currentDir === clean) {
+      emitOneStep();
+    } else {
+      stopHoldBeat();
+    }
+  }, repeatMs);
 }
 
 function triggerDrop() {

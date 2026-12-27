@@ -67,20 +67,21 @@ function handleLiveControl(msg) {
   if (!msg || appState.uiState !== 'PLAYING') return;
   appState.lastP2pInputAt = Date.now();
   const dir = String(msg.dir ?? msg.dpad_dir ?? 'NONE').toUpperCase();
-  const isDrop = msg.drop === true || msg.drop_requested === true;
+  const isDrop = msg.drop === true || msg.drop_requested === true || msg.mode === 'drop';
   if (isDrop && appState.dropTriggeredForSession !== appState.sessionId) {
     el.activeDirLabel.textContent = 'DROP!';
     engine.setDpadDirection('NONE');
     triggerDropSequence();
     return;
   }
-  if (msg.mode === 'step' && dir !== 'NONE') {
+  if (dir !== 'NONE') {
     el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STEP';
-    engine.nudgeStep(dir, 0.085, 0.075);
+    // Every command is a fine, gentle bounded step (~40% of a capsule width) — zero runaway & zero dropped taps!
+    engine.nudgeStep(dir, 0.048, 0.042);
     return;
   }
-  el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STANDBY';
-  engine.setDpadDirection(dir);
+  el.activeDirLabel.textContent = 'STANDBY';
+  engine.setDpadDirection('NONE');
 }
 
 const firebaseStream = new FirebaseBoothStream({
@@ -280,7 +281,7 @@ function enterPlayingState(session) {
       const dir = String(session.dpad_dir || 'NONE').toUpperCase();
       if (dir !== 'NONE') {
         el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STEP';
-        engine.nudgeStep(dir, 0.095, 0.085);
+        engine.nudgeStep(dir, 0.055, 0.048);
       } else {
         el.activeDirLabel.textContent = 'STANDBY';
         engine.setDpadDirection('NONE');
