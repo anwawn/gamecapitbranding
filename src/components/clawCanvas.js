@@ -54,6 +54,8 @@ export class ClawCanvasEngine {
 
     this.mode = 'IDLE'; // IDLE | PLAYING | SEQUENCE | RESULT
     this.dpadDir = 'NONE';
+    this.lastDirAt = 0; // deadman watchdog for held movement
+    this.nudgeTarget = null; // { nx, ny } for crisp discrete step movement (eliminates HTTP runaway!)
 
     this.claw = {
       nx: 0.52,
@@ -265,7 +267,35 @@ export class ClawCanvasEngine {
   }
 
   setDpadDirection(dir) {
-    this.dpadDir = String(dir || 'NONE').toUpperCase();
+    const clean = String(dir || 'NONE').toUpperCase();
+    this.dpadDir = clean;
+    if (clean !== 'NONE') {
+      this.nudgeTarget = null;
+      this.lastDirAt = performance.now();
+    }
+  }
+
+  /**
+   * Perform a crisp, bounded single-step move (used on quick taps & slow fallback sync).
+   * Guarantees the claw NEVER flies from edge to edge due to network latency.
+   */
+  nudgeStep(dir, stepX = 0.085, stepY = 0.075) {
+    const clean = String(dir || 'NONE').toUpperCase();
+    if (clean === 'NONE' || this.mode !== 'PLAYING') return;
+    const baseNx = this.nudgeTarget ? this.nudgeTarget.nx : this.claw.nx;
+    const baseNy = this.nudgeTarget ? this.nudgeTarget.ny : this.claw.ny;
+    let tx = baseNx;
+    let ty = baseNy;
+    if (clean === 'LEFT') tx -= stepX;
+    if (clean === 'RIGHT') tx += stepX;
+    if (clean === 'UP') ty -= stepY;
+    if (clean === 'DOWN') ty += stepY;
+    this.dpadDir = 'NONE';
+    this.nudgeTarget = {
+      nx: Math.max(0.09, Math.min(0.91, tx)),
+      ny: Math.max(0.10, Math.min(0.88, ty)),
+    };
+    this.onSound('move');
   }
 
   isOverChute(nx, ny) {
@@ -546,8 +576,40 @@ export class ClawCanvasEngine {
     }
 
     if (this.mode === 'PLAYING') {
-      const speedX = 0.56;
-      const speedY = 0.50;
+      // Smooth discrete step nudge (used by slow HTTP fallback & quick taps — zero runaway!)
+      if (this.nudgeTarget) {
+        const dx = this.nudgeTarget.nx - this.claw.nx;
+        const dy = this.nudgeTarget.ny - this.claw.ny;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 0.004) {
+          this.claw.nx = this.nudgeTarget.nx;
+          this.claw.ny = this.nudgeTarget.ny;
+          this.nudgeTarget = null;
+          this.claw.vx *= 0.4;
+          this.claw.vy *= 0.4;
+        } else {
+          const maxStepSpeed = 0.42;
+          const vx = Math.max(-maxStepSpeed, Math.min(maxStepSpeed, dx * 9));
+          const vy = Math.max(-maxStepSpeed, Math.min(maxStepSpeed, dy * 9));
+          this.claw.vx += (vx - this.claw.vx) * Math.min(1, dt * 16);
+          this.claw.vy += (vy - this.claw.vy) * Math.min(1, dt * 16);
+          this.claw.nx = Math.max(0.09, Math.min(0.91, this.claw.nx + this.claw.vx * dt));
+          this.claw.ny = Math.max(0.10, Math.min(0.88, this.claw.ny + this.claw.vy * dt));
+          this.claw.swayVel += -this.claw.vx * 1.45 * dt * 8;
+        }
+        this.claw.cableLen += (0.05 - this.claw.cableLen) * dt * 6;
+        this.claw.openTarget = 0.92;
+        return;
+      }
+
+      // Deadman safety watchdog: if a held direction hasn't been refreshed for 480ms, stop automatically!
+      if (this.dpadDir !== 'NONE' && performance.now() - this.lastDirAt > 480) {
+        this.dpadDir = 'NONE';
+      }
+
+      // Controlled arcade speed so players can aim accurately over capsules
+      const speedX = 0.34;
+      const speedY = 0.30;
       let moveX = 0;
       let moveY = 0;
       if (this.dpadDir === 'LEFT') moveX = -1;
@@ -559,8 +621,7 @@ export class ClawCanvasEngine {
         this.onSound('move');
       }
 
-      // Snappy motor accel + natural deceleration glide
-      const accel = (moveX !== 0 || moveY !== 0) ? 16 : 9;
+      const accel = (moveX !== 0 || moveY !== 0) ? 14 : 11;
       this.claw.vx += (moveX * speedX - this.claw.vx) * Math.min(1, dt * accel);
       this.claw.vy += (moveY * speedY - this.claw.vy) * Math.min(1, dt * accel);
 
@@ -570,8 +631,7 @@ export class ClawCanvasEngine {
       this.claw.nx = nextNx;
       this.claw.ny = nextNy;
 
-      // Inertial pendulum swing when moving or hitting wall stops
-      this.claw.swayVel += (-this.claw.vx * 1.6 + dVx * 0.15) * dt * 9;
+      this.claw.swayVel += (-this.claw.vx * 1.5 + dVx * 0.14) * dt * 8;
       this.claw.cableLen += (0.05 - this.claw.cableLen) * dt * 6;
       this.claw.openTarget = 0.92;
       return;

@@ -232,14 +232,24 @@ function setControlsDisabled(disabled) {
   });
 }
 
+let holdBeatTimer = null;
+
+function stopHoldBeat() {
+  if (holdBeatTimer) {
+    clearInterval(holdBeatTimer);
+    holdBeatTimer = null;
+  }
+}
+
 function sendDirection(dir) {
   if (state.phase !== 'PLAYING' || state.dropSent) return;
   const clean = String(dir || 'NONE').toUpperCase();
   if (clean === state.currentDir) return;
   state.currentDir = clean;
+  stopHoldBeat();
 
   el.ctrlDirLabel.textContent = clean === 'NONE'
-    ? (realtimeClient.isConnected() ? (realtimeClient.rttMs ? `LIVE • ${realtimeClient.rttMs}ms` : 'LIVE P2P') : 'STANDBY')
+    ? (realtimeClient.isConnected() ? (realtimeClient.rttMs ? `LIVE • ${realtimeClient.rttMs}ms` : 'LIVE P2P') : 'STEP MODE')
     : (DIR_LABELS[clean] || 'STANDBY');
   el.ctrlDirLabel.style.color = clean === 'NONE' && realtimeClient.isConnected() ? '#34D399' : 'var(--primary)';
   document.querySelectorAll('.dpad-btn').forEach((btn) => {
@@ -248,9 +258,23 @@ function sendDirection(dir) {
 
   if (clean !== 'NONE') navigator.vibrate?.(12);
 
-  // Instant WebRTC P2P path (~30ms)! Only fall back to GAS HTTP if WebRTC is not connected.
-  const sentP2p = realtimeClient.sendControl(clean, false);
-  if (!sentP2p) {
+  if (realtimeClient.isConnected()) {
+    // Fast WebRTC P2P: instant movement + 180ms keepalive heartbeat while button is held
+    realtimeClient.sendControl(clean, false);
+    if (clean !== 'NONE') {
+      holdBeatTimer = setInterval(() => {
+        if (state.phase === 'PLAYING' && !state.dropSent && state.currentDir === clean && realtimeClient.isConnected()) {
+          realtimeClient.sendControl(clean, false);
+        } else {
+          stopHoldBeat();
+        }
+      }, 180);
+    }
+    return;
+  }
+
+  // Fallback GAS HTTP mode: send ONLY discrete directional steps (NEVER send a delayed 'NONE' that floods the queue!)
+  if (clean !== 'NONE') {
     pendingDir = clean;
     flushInputQueue();
   }
@@ -258,6 +282,7 @@ function sendDirection(dir) {
 
 function triggerDrop() {
   if (state.phase !== 'PLAYING' || state.dropSent) return;
+  stopHoldBeat();
   state.dropSent = true;
   state.currentDir = 'NONE';
   el.ctrlDirLabel.textContent = 'DROP!';
@@ -298,6 +323,7 @@ function showResult(session) {
 }
 
 async function handleExitGame() {
+  stopHoldBeat();
   stopTimer();
   const code = state.voucherCode;
   const sid = state.sessionId;

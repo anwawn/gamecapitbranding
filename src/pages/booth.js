@@ -57,6 +57,7 @@ let appState = {
   lastConfigSig: '',
   dropTriggeredForSession: '',
   lastP2pInputAt: 0,
+  lastGasInputStamp: '',
 };
 
 const DIR_LABELS = { NONE: 'STANDBY', UP: 'MAJU ▲', DOWN: 'MUNDUR ▼', LEFT: 'KIRI ◀', RIGHT: 'KANAN ▶' };
@@ -67,11 +68,19 @@ const realtimeHost = new BoothRealtimeHost({
     if (appState.uiState !== 'PLAYING') return;
     appState.lastP2pInputAt = Date.now();
     const dir = String(msg.dpad_dir || 'NONE').toUpperCase();
-    el.activeDirLabel.textContent = msg.drop_requested ? 'DROP!' : (DIR_LABELS[dir] || 'STANDBY');
-    engine.setDpadDirection(msg.drop_requested ? 'NONE' : dir);
     if (msg.drop_requested === true && appState.dropTriggeredForSession !== appState.sessionId) {
+      el.activeDirLabel.textContent = 'DROP!';
+      engine.setDpadDirection('NONE');
       triggerDropSequence();
+      return;
     }
+    if (msg.mode === 'step' && dir !== 'NONE') {
+      el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STEP';
+      engine.nudgeStep(dir, 0.085, 0.075);
+      return;
+    }
+    el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STANDBY';
+    engine.setDpadDirection(dir);
   },
   onStatus: () => {
     // Silent operation on TV display
@@ -219,6 +228,7 @@ function enterPlayingState(session) {
     appState.uiState = 'PLAYING';
     appState.dropTriggeredForSession = '';
     appState.lastP2pInputAt = 0;
+    appState.lastGasInputStamp = String(session.updated_at || '');
     soundFx.unlock();
     soundFx.pair();
     engine.setMode('PLAYING');
@@ -232,12 +242,21 @@ function enterPlayingState(session) {
   el.playingHud.classList.remove('hidden');
   el.activePlayerName.textContent = session.player_name || 'Pemain';
 
-  // When P2P WebRTC is active and recently sent input, do NOT let stale GAS HTTP polls overwrite the claw direction!
-  const p2pLive = realtimeHost.isConnected() && Date.now() - appState.lastP2pInputAt < 5000;
-  if (!p2pLive) {
-    const dir = String(session.dpad_dir || 'NONE').toUpperCase();
-    el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STANDBY';
-    engine.setDpadDirection(dir);
+  // When WebRTC P2P is connected, ignore stale GAS direction polls completely.
+  // In GAS fallback mode, apply each new update as EXACTLY ONE crisp bounded step (zero edge-to-edge runaway!)
+  if (!realtimeHost.isConnected()) {
+    const stamp = `${session.updated_at || ''}:${session.dpad_dir || 'NONE'}`;
+    if (stamp !== appState.lastGasInputStamp) {
+      appState.lastGasInputStamp = stamp;
+      const dir = String(session.dpad_dir || 'NONE').toUpperCase();
+      if (dir !== 'NONE') {
+        el.activeDirLabel.textContent = DIR_LABELS[dir] || 'STEP';
+        engine.nudgeStep(dir, 0.095, 0.085);
+      } else {
+        el.activeDirLabel.textContent = 'STANDBY';
+        engine.setDpadDirection('NONE');
+      }
+    }
   }
 
   if ((session.drop_requested === true || session.drop_requested === 'true') && appState.dropTriggeredForSession !== session.session_id) {
