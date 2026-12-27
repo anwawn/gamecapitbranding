@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>Claw Machine Booth</title>
+  <link rel="stylesheet" href="./src/styles/theme.css" />
+  <link rel="stylesheet" href="./src/styles/booth.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <div class="ambient-grid" aria-hidden="true"></div>
+
+  <!-- Fullscreen Portrait Kiosk Display (Zero Menus) -->
+  <main class="kiosk-shell" id="boothApp">
+    <div class="kiosk-portrait-frame">
+      <!-- Subtle Floating Brand Marquee -->
+      <div class="kiosk-marquee" id="brandMarquee">
+        <div id="brandLogoSlot"></div>
+        <div class="marquee-text">
+          <h1 class="brand-title" id="brandName">NOVA CLAW</h1>
+          <p class="brand-tagline" id="brandTagline">Scan QR • Arahkan Capit • Bawa Pulang Hadiah</p>
+        </div>
+      </div>
+
+      <!-- Fullscreen Claw Machine Canvas -->
+      <div class="cabinet-wrapper">
+        <canvas id="clawCanvas" class="claw-canvas" aria-label="Mesin Capit"></canvas>
+        <img id="cabinetFrameImg" class="cabinet-frame-overlay hidden" alt="" aria-hidden="true" />
+      </div>
+
+      <!-- Active Player Floating HUD (Only visible while PLAYING / SEQUENCE) -->
+      <div class="playing-hud hidden" id="playingHud">
+        <div class="playing-hud-player">
+          <span class="status-dot playing"></span>
+          <div class="playing-hud-meta">
+            <span class="playing-name" id="activePlayerName">—</span>
+            <span class="playing-dir mono" id="activeDirLabel">STANDBY</span>
+          </div>
+        </div>
+        <div class="timer-pill mono" id="timerDisplay">00:45</div>
+      </div>
+
+      <!-- IDLE Always-Visible Aesthetic QR Dock (Android TV / Non-Touch Ready) -->
+      <aside class="idle-qr-dock glass-panel" id="idleQrDock" aria-label="Scan QR untuk bermain">
+        <div class="qr-card" id="qrBox" aria-label="QR Code untuk mulai bermain"></div>
+        <div class="qr-dock-text">
+          <div class="qr-dock-badge">
+            <span class="status-dot idle"></span>
+            <span>SCAN UNTUK MAIN</span>
+          </div>
+          <p class="qr-dock-cta" id="idleCtaText">Scan QR dari HP kamu untuk mengendalikan mesin capit.</p>
+          <span class="session-chip" id="sessionIdChip">SESI: —</span>
+        </div>
+      </aside>
+
+      <!-- Result Overlay -->
+      <div class="kiosk-modal-backdrop hidden" id="resultOverlay">
+        <div class="result-card glass-panel" id="resultCard">
+          <span class="result-badge" id="resultBadge">HASIL PERMAINAN</span>
+          <div class="result-prize-visual" id="resultPrizeVisual"></div>
+          <div class="result-player" id="resultPlayerName">Pemain</div>
+          <h2 class="result-title" id="resultTitle">Selamat!</h2>
+          <p class="result-message" id="resultMessage"></p>
+          <div class="waiting-bar" style="width:100%;">
+            <span class="pulse-spinner"></span>
+            <span id="resultCountdownText">Menunggu pemain menekan Exit Game...</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="./src/pages/booth.js"></script>
+</body>
+</html>

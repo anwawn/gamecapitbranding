@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>Claw Machine Controller</title>
+  <link rel="stylesheet" href="../src/styles/theme.css" />
+  <link rel="stylesheet" href="../src/styles/play.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <div class="ambient-grid" aria-hidden="true"></div>
+
+  <main class="play-shell">
+    <!-- 1. Entry Form (Name + Voucher Code) -->
+    <section class="join-card glass-panel" id="joinView">
+      <div class="join-brand">
+        <div id="joinLogoSlot">
+          <div class="join-brand-mark" id="joinLogoMark">N</div>
+        </div>
+        <div>
+          <h1 class="join-title" id="joinBrandName">NOVA CLAW</h1>
+          <p class="join-sub">Mobile D-Pad Controller</p>
+        </div>
+      </div>
+
+      <div class="info-banner" id="sessionBanner">
+        Masukkan nama dan kode voucher tiket untuk mengendalikan mesin capit.
+      </div>
+
+      <div class="error-banner hidden" id="joinError"></div>
+
+      <form class="join-form" id="joinForm" autocomplete="off">
+        <div class="field">
+          <label for="sessionInput">ID Sesi Booth</label>
+          <input class="input mono" id="sessionInput" name="session_id" placeholder="BOOTH-XXXXXX" required />
+        </div>
+        <div class="field">
+          <label for="playerNameInput">Nama Kamu</label>
+          <input class="input" id="playerNameInput" name="player_name" maxlength="40" placeholder="Contoh: Raka" required />
+        </div>
+        <div class="field">
+          <label for="voucherInput">Kode Voucher / Tiket</label>
+          <input class="input mono" id="voucherInput" name="voucher_code" maxlength="32" placeholder="Contoh: DEMO-1001" style="text-transform:uppercase;" required />
+        </div>
+        <button class="btn btn-primary" type="submit" id="joinSubmitBtn" style="padding:13px 18px;font-size:1rem;">
+          Mulai Bermain
+        </button>
+      </form>
+    </section>
+
+    <!-- 2. Instant Landscape D-Pad Controller (Auto-rotated if phone is portrait) -->
+    <section class="controller-console hidden" id="controllerView">
+      <header class="ctrl-topbar glass-panel">
+        <div class="ctrl-player-wrap">
+          <img id="ctrlLogoImg" class="ctrl-logo hidden" alt="" />
+          <span class="ctrl-player-name" id="ctrlPlayerName">Pemain</span>
+          <span class="ctrl-voucher-tag" id="ctrlVoucherTag">—</span>
+        </div>
+
+        <div class="ctrl-center-status">
+          <div class="ctrl-timer" id="ctrlTimer">00:45</div>
+          <button class="btn btn-danger btn-sm" type="button" id="exitGameBtn">Exit Game</button>
+        </div>
+      </header>
+
+      <div class="ctrl-pad-deck">
+        <!-- Left: D-Pad ONLY -->
+        <div class="dpad-zone">
+          <div class="dpad-housing" id="dpadHousing" role="group" aria-label="D-Pad pengarah capit">
+            <button type="button" class="dpad-btn dpad-up" data-dir="UP" aria-label="Maju">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 5l8 11H4z"/></svg>
+            </button>
+            <button type="button" class="dpad-btn dpad-left" data-dir="LEFT" aria-label="Kiri">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 12l11-8v16z"/></svg>
+            </button>
+            <div class="dpad-core"><div class="dpad-core-dot"></div></div>
+            <button type="button" class="dpad-btn dpad-right" data-dir="RIGHT" aria-label="Kanan">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 12L8 4v16z"/></svg>
+            </button>
+            <button type="button" class="dpad-btn dpad-down" data-dir="DOWN" aria-label="Mundur">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 19l-8-11h16z"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Center: Status Feedback -->
+        <div class="ctrl-mid-info">
+          <div class="ctrl-dir-label" id="ctrlDirLabel">STANDBY</div>
+          <div class="ctrl-hint">Tahan arah untuk menggerakkan capit. Tekan DROP saat pas!</div>
+        </div>
+
+        <!-- Right: Big DROP Button -->
+        <div class="drop-zone">
+          <button type="button" class="drop-btn" id="dropBtn" aria-label="Turunkan Capit">
+            DROP
+          </button>
+        </div>
+      </div>
+
+      <!-- Result Overlay inside Landscape Controller (stays aligned with rotation) -->
+      <div class="ctrl-result-overlay hidden" id="ctrlResultOverlay">
+        <div class="ctrl-result-card glass-panel">
+          <span class="badge unused" id="ctrlResultBadge">HASIL</span>
+          <div class="ctrl-result-prize-img" id="ctrlResultVisual"></div>
+          <h2 style="margin:0;font-family:var(--font-display);font-size:1.35rem;" id="ctrlResultTitle">Selesai!</h2>
+          <p style="margin:0;font-size:0.86rem;color:var(--text-muted);line-height:1.45;" id="ctrlResultDesc"></p>
+          <button class="btn btn-primary" type="button" id="resultExitBtn" style="width:100%;padding:12px;">
+            Exit Game &amp; Selesai
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Completed / Exited Screen -->
+    <section class="join-card glass-panel hidden" id="exitedView" style="text-align:center;">
+      <div style="font-size:2.4rem;">✅</div>
+      <h2 style="margin:0;font-family:var(--font-display);">Sesi Selesai</h2>
+      <p style="margin:0;font-size:0.88rem;color:var(--text-muted);line-height:1.5;">
+        Terima kasih sudah bermain! Voucher <strong class="mono" id="usedVoucherLabel">—</strong> sudah ditandai selesai (<em>used</em>) dan tidak dapat digunakan ulang.
+      </p>
+      <button class="btn btn-ghost" type="button" id="backToJoinBtn">Kembali ke Halaman Awal</button>
+    </section>
+  </main>
+
+  <script type="module" src="../src/pages/play.js"></script>
+</body>
+</html>
