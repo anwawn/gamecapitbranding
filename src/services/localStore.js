@@ -188,6 +188,19 @@ export function localHandleRequest(action, payload = {}) {
       };
     }
 
+    case 'poll_state': {
+      const requestedId = payload.session_id ? String(payload.session_id).trim().toUpperCase() : '';
+      const activeId = requestedId || db.current_session_id;
+      const session = getOrCreateSession(db, activeId);
+      return {
+        ok: true,
+        mode: 'local',
+        current_session_id: db.current_session_id,
+        session,
+        server_time: new Date().toISOString(),
+      };
+    }
+
     case 'create_new_session': {
       const newId = generateSessionId();
       db.current_session_id = newId;
@@ -294,10 +307,18 @@ export function localHandleRequest(action, payload = {}) {
         };
       }
 
-      const rollResult = rollWeightedPrize(db.prizes, db.config.gameplay || {}, {
-        winsToday: db.daily_meta?.wins_today || 0,
-        lastWinTimestamp: db.daily_meta?.last_win_ts || 0,
-      });
+      const hitTarget = payload.hit_target === undefined ? true : Boolean(payload.hit_target && payload.hit_target !== 'false');
+      const rollResult = hitTarget
+        ? rollWeightedPrize(db.prizes, db.config.gameplay || {}, {
+            winsToday: db.daily_meta?.wins_today || 0,
+            lastWinTimestamp: db.daily_meta?.last_win_ts || 0,
+          })
+        : {
+            won: false,
+            prize: null,
+            reason: 'missed_target',
+            roll: null,
+          };
 
       const nowIso = new Date().toISOString();
       session.state = 'RESULT';

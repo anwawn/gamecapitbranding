@@ -11,6 +11,7 @@ import { backendClient } from '../services/backendClient.js';
 import { applyTheme } from '../services/themeEngine.js';
 import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
+import { enableAutoFullscreen } from '../services/fullscreen.js';
 import { ClawCanvasEngine } from '../components/clawCanvas.js';
 import { renderQRSvg } from '../utils/qrcode.js';
 import { escapeHtml, formatTimer, tierColor } from '../utils/format.js';
@@ -56,10 +57,10 @@ let appState = {
 };
 
 const engine = new ClawCanvasEngine(el.canvas, {
-  onResolveNeeded: async () => {
+  onResolveNeeded: async (dropMeta = {}) => {
     if (!appState.sessionId) return { won: false, prize: null };
     try {
-      const res = await backendClient.resolvePrize(appState.sessionId);
+      const res = await backendClient.resolvePrize(appState.sessionId, dropMeta);
       return {
         won: Boolean(res && res.won),
         prize: res && res.prize ? res.prize : null,
@@ -273,55 +274,74 @@ function showResultScreen(res) {
   }, 1000);
 }
 
+let lastBootstrapAt = 0;
+
+function applySessionSnapshot(serverSessionId, session) {
+  if (serverSessionId && serverSessionId !== appState.sessionId && session.state === 'IDLE') {
+    enterIdleState(serverSessionId);
+    return;
+  }
+
+  if (session.state === 'IDLE' || session.state === 'EXITED') {
+    if (appState.uiState !== 'IDLE' || appState.sessionId !== serverSessionId) {
+      enterIdleState(serverSessionId);
+    }
+    return;
+  }
+
+  if (session.state === 'PLAYING') {
+    if (appState.uiState === 'SEQUENCE') return;
+    enterPlayingState(session);
+    return;
+  }
+
+  if (session.state === 'RESULT') {
+    if (appState.uiState === 'PLAYING' && appState.dropTriggeredForSession !== session.session_id) {
+      triggerDropSequence();
+      return;
+    }
+    if (appState.uiState === 'IDLE') {
+      appState.sessionId = session.session_id;
+      appState.session = session;
+      showResultScreen({
+        won: session.result_status === 'win',
+        prize: session.result_status === 'win'
+          ? {
+              prize_id: session.result_prize_id,
+              name: session.result_prize_name,
+              image_url: session.result_prize_image,
+              value_tier: session.result_prize_tier,
+            }
+          : null,
+      });
+    }
+  }
+}
+
 async function pollState() {
   try {
-    const res = await backendClient.bootstrap('');
+    const needFullBootstrap =
+      lastBootstrapAt === 0 ||
+      (appState.uiState === 'IDLE' && Date.now() - lastBootstrapAt > 8000);
+
+    if (needFullBootstrap) {
+      const res = await backendClient.bootstrap('');
+      if (!res || !res.ok) return;
+      lastBootstrapAt = Date.now();
+      updateBrandUI(res.config || DEFAULT_CONFIG, res.prizes || []);
+      const serverSessionId = res.current_session_id || '';
+      const session = res.session || { session_id: serverSessionId, state: 'IDLE' };
+      applySessionSnapshot(serverSessionId, session);
+      return;
+    }
+
+    // Ultra-fast CacheService poll during live gameplay (tiny JSON, ~10x faster on GAS!)
+    const targetSid = appState.uiState === 'PLAYING' || appState.uiState === 'SEQUENCE' ? appState.sessionId : '';
+    const res = await backendClient.pollState(targetSid);
     if (!res || !res.ok) return;
-
-    updateBrandUI(res.config || DEFAULT_CONFIG, res.prizes || []);
-
     const serverSessionId = res.current_session_id || '';
     const session = res.session || { session_id: serverSessionId, state: 'IDLE' };
-
-    if (serverSessionId && serverSessionId !== appState.sessionId && session.state === 'IDLE') {
-      enterIdleState(serverSessionId);
-      return;
-    }
-
-    if (session.state === 'IDLE' || session.state === 'EXITED') {
-      if (appState.uiState !== 'IDLE' || appState.sessionId !== serverSessionId) {
-        enterIdleState(serverSessionId);
-      }
-      return;
-    }
-
-    if (session.state === 'PLAYING') {
-      if (appState.uiState === 'SEQUENCE') return;
-      enterPlayingState(session);
-      return;
-    }
-
-    if (session.state === 'RESULT') {
-      if (appState.uiState === 'PLAYING' && appState.dropTriggeredForSession !== session.session_id) {
-        triggerDropSequence();
-        return;
-      }
-      if (appState.uiState === 'IDLE') {
-        appState.sessionId = session.session_id;
-        appState.session = session;
-        showResultScreen({
-          won: session.result_status === 'win',
-          prize: session.result_status === 'win'
-            ? {
-                prize_id: session.result_prize_id,
-                name: session.result_prize_name,
-                image_url: session.result_prize_image,
-                value_tier: session.result_prize_tier,
-              }
-            : null,
-        });
-      }
-    }
+    applySessionSnapshot(serverSessionId, session);
   } catch {
     // Keep last frame smoothly while reconnecting across mobile/booth networks
   }
@@ -329,10 +349,11 @@ async function pollState() {
 
 const poller = new AdaptivePoller(
   pollState,
-  () => (appState.uiState === 'PLAYING' || appState.uiState === 'SEQUENCE' ? 420 : 1800)
+  () => (appState.uiState === 'PLAYING' || appState.uiState === 'SEQUENCE' ? 180 : 1200)
 );
 
-// Unlock audio on any pointer/remote interaction on TV
+// Auto-fullscreen across browsers & Android TV + unlock audio on first interaction
+enableAutoFullscreen();
 window.addEventListener('pointerdown', () => soundFx.unlock(), { once: true });
 
 // Boot

@@ -43,6 +43,8 @@ export class ClawCanvasEngine {
 
     // Chute location in normalized playfield space (front-left)
     this.chute = { nx: 0.16, ny: 0.80 };
+    // Real grab radius (normalized floor distance) — dropping outside this ALWAYS misses
+    this.grabRadius = 0.115;
 
     // Theme tokens (updated from config)
     this.theme = {
@@ -74,9 +76,10 @@ export class ClawCanvasEngine {
 
     // Sequence state machine
     this.seq = {
-      phase: 'NONE', // DESCEND | WAIT_RESOLVE | GRAB | LIFT | CARRY | SLIP_FALL | DROP_INTO_CHUTE | RETURN_HOME
+      phase: 'NONE', // DESCEND | WAIT_RESOLVE | GRAB | LIFT | CARRY | SLIP_FALL | DROP_INTO_CHUTE
       timer: 0,
       targetItem: null,
+      hitTarget: false,
       grabbedItem: null,
       resolvePromise: null,
       resolvedData: null,
@@ -261,37 +264,68 @@ export class ClawCanvasEngine {
     this.seq.resolvedData = null;
     this.seq.slipTriggered = false;
     this.seq.grabbedItem = null;
-    this.seq.targetItem = this.findNearestItem(this.claw.nx, this.claw.ny);
+
+    const hitInfo = this.evaluateGrabTarget(this.claw.nx, this.claw.ny);
+    this.seq.targetItem = hitInfo.hit ? hitInfo.item : null;
+    this.seq.hitTarget = hitInfo.hit;
     this.claw.open = 1;
     this.onSound('drop');
 
-    // Fire server-side weighted prize roll immediately so result is ready at lift apex
+    // Tell backend truthfully whether claw actually aligned over a ball & which prize ID
+    const dropMeta = {
+      hit_target: hitInfo.hit,
+      target_prize_id: hitInfo.hit && hitInfo.item ? hitInfo.item.prize_id : '',
+      drop_nx: Number(this.claw.nx.toFixed(3)),
+      drop_ny: Number(this.claw.ny.toFixed(3)),
+    };
+
     this.seq.resolvePromise = Promise.resolve()
-      .then(() => this.onResolveNeeded())
+      .then(() => this.onResolveNeeded(dropMeta))
       .then((res) => {
-        this.seq.resolvedData = res || { won: false, prize: null };
-        return res;
+        // Hard client-side safety guard: NEVER allow a win when claw missed every ball
+        if (!hitInfo.hit) {
+          this.seq.resolvedData = { won: false, prize: null, reason: 'missed_target' };
+        } else {
+          this.seq.resolvedData = res || { won: false, prize: null };
+        }
+        return this.seq.resolvedData;
       })
       .catch(() => {
-        this.seq.resolvedData = { won: false, prize: null };
+        this.seq.resolvedData = { won: false, prize: null, reason: 'error' };
       });
     return true;
   }
 
-  findNearestItem(nx, ny) {
+  isOverChute(nx, ny) {
+    return Math.hypot(nx - this.chute.nx, ny - this.chute.ny) < 0.17;
+  }
+
+  evaluateGrabTarget(nx, ny) {
+    if (this.isOverChute(nx, ny)) {
+      return { hit: false, item: null, dist: Infinity };
+    }
     let best = null;
     let bestDist = Infinity;
     for (const item of this.items) {
       if (!item.visible) continue;
+      // Weight depth slightly so visual overlap matches hit check
       const dx = item.nx - nx;
-      const dy = item.ny - ny;
+      const dy = (item.ny - ny) * 1.1;
       const d = Math.hypot(dx, dy);
       if (d < bestDist) {
         bestDist = d;
         best = item;
       }
     }
-    return best;
+    return {
+      hit: Boolean(best && bestDist <= this.grabRadius),
+      item: best,
+      dist: bestDist,
+    };
+  }
+
+  findNearestItem(nx, ny) {
+    return this.evaluateGrabTarget(nx, ny).item;
   }
 
   findItemForPrize(prize) {
@@ -438,23 +472,27 @@ export class ClawCanvasEngine {
     }
 
     if (s.phase === 'WAIT_RESOLVE') {
-      // Wait briefly for GAS/relay response (max 4s safety fallback)
+      // Wait briefly for backend response (max 4s safety fallback)
       if (s.resolvedData || s.timer > 4.0) {
         if (!s.resolvedData) s.resolvedData = { won: false, prize: null };
-        const res = s.resolvedData;
-        if (res.won && res.prize) {
-          const item = this.findItemForPrize(res.prize);
-          if (item) {
-            item.grabbed = true;
-            s.grabbedItem = item;
+        // ONLY physically grab a ball if the claw actually hit one!
+        if (s.hitTarget && s.targetItem) {
+          const item = s.targetItem;
+          // Sync visual label/sprite only if server selected a different prize for the grabbed capsule
+          if (s.resolvedData.won && s.resolvedData.prize && s.resolvedData.prize.prize_id !== item.prize_id) {
+            item.prize_id = s.resolvedData.prize.prize_id;
+            item.name = s.resolvedData.prize.name;
+            item.image_url = s.resolvedData.prize.image_url || '';
+            item.value_tier = s.resolvedData.prize.value_tier || 1;
+            item.color = tierColor(item.value_tier);
+            if (item.image_url) this.preloadImage(item.image_url);
           }
+          item.grabbed = true;
+          s.grabbedItem = item;
         } else {
-          // Near-miss visual! Grab nearest capsule temporarily so it slips convincingly
-          const nearItem = this.findNearestItem(this.claw.nx, this.claw.ny);
-          if (nearItem) {
-            nearItem.grabbed = true;
-            s.grabbedItem = nearItem;
-          }
+          // Missed all balls: lift an empty claw!
+          s.grabbedItem = null;
+          s.resolvedData = { won: false, prize: null, reason: 'missed_target' };
         }
         s.phase = 'LIFT';
         s.timer = 0;
@@ -472,7 +510,17 @@ export class ClawCanvasEngine {
         s.grabbedItem.tilt = Math.sin(this.time * 9) * 0.08;
       }
 
-      // Near-miss slip halfway up when losing!
+      // If missed completely -> open empty claw & finish cleanly once lifted
+      if (!s.hitTarget) {
+        if (this.claw.cableLen <= 0.065) {
+          this.onSound('slip');
+          this.claw.open = 0.85;
+          this.finishSequence();
+        }
+        return;
+      }
+
+      // Near-miss slip halfway up when hit a ball but dynamic win-rate rolled no-win
       const won = Boolean(s.resolvedData && s.resolvedData.won);
       if (!won && !s.slipTriggered && liftProgress > 0.56) {
         s.slipTriggered = true;
@@ -942,11 +990,22 @@ export class ClawCanvasEngine {
     ctx.fill();
 
     if (isPlaying) {
-      ctx.strokeStyle = hexAlpha(this.theme.primary, 0.68 + Math.sin(this.time * 8) * 0.25);
-      ctx.lineWidth = 3;
+      const target = this.evaluateGrabTarget(this.claw.nx, this.claw.ny);
+      if (target.hit) {
+        // Locked on a prize ball! Crisp glowing green aim ring
+        ctx.strokeStyle = `rgba(52, 211, 153, ${0.8 + Math.sin(this.time * 10) * 0.2})`;
+        ctx.lineWidth = 4;
+        ctx.setLineDash([]);
+      } else {
+        // Empty space or drop chute — subtle dashed cyan ring
+        ctx.strokeStyle = hexAlpha(this.theme.primary, 0.5);
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([6, 6]);
+      }
       ctx.beginPath();
-      ctx.arc(0, 0, rad * 0.78, 0, Math.PI * 2);
+      ctx.arc(0, 0, rad * 0.82, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.setLineDash([]);
     }
     ctx.restore();
   }

@@ -1,0 +1,10 @@
+{
+  "name": "Claw Machine Controller",
+  "short_name": "Claw Pad",
+  "start_url": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#070B1E",
+  "theme_color": "#070B1E"
+}

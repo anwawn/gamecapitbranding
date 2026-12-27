@@ -11,6 +11,7 @@ import { backendClient } from '../services/backendClient.js';
 import { applyTheme, showToast } from '../services/themeEngine.js';
 import { AdaptivePoller } from '../services/polling.js';
 import { soundFx } from '../services/soundFx.js';
+import { enableAutoFullscreen, requestAppFullscreen } from '../services/fullscreen.js';
 import { escapeHtml, formatTimer } from '../utils/format.js';
 
 const el = {
@@ -278,9 +279,8 @@ async function handleExitGame() {
 async function pollSession() {
   if (state.phase !== 'PLAYING' && state.phase !== 'RESULT') return;
   try {
-    const res = await backendClient.bootstrap(state.sessionId);
+    const res = await backendClient.pollState(state.sessionId);
     if (!res || !res.ok) return;
-    if (res.config) applyConfigVisuals(res.config);
     const s = res.session;
     if (!s) return;
     if (s.state === 'RESULT') {
@@ -299,7 +299,7 @@ async function pollSession() {
 
 const poller = new AdaptivePoller(
   pollSession,
-  () => (state.dropSent ? 600 : 1400)
+  () => (state.dropSent ? 400 : 1200)
 );
 
 function bindDpadControls() {
@@ -387,7 +387,8 @@ el.joinForm.addEventListener('submit', async (e) => {
     soundFx.pair();
     poller.start(false);
 
-    // Opportunistic orientation lock (never blocks user if unsupported)
+    // Opportunistic fullscreen & landscape lock (never blocks user if unsupported)
+    requestAppFullscreen();
     try {
       screen.orientation?.lock?.('landscape').catch(() => {});
     } catch {}
@@ -420,6 +421,7 @@ document.addEventListener('touchmove', (e) => {
 }, { passive: false });
 
 (async function init() {
+  enableAutoFullscreen();
   bindDpadControls();
   await backendClient.init();
 

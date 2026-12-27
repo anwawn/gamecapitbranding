@@ -171,6 +171,10 @@ class BackendClient {
     return this.requestGet('bootstrap', { session_id: sessionId });
   }
 
+  pollState(sessionId = '') {
+    return this.requestGet('poll_state', { session_id: sessionId });
+  }
+
   claimVoucher(sessionId, voucherCode, playerName) {
     return this.requestPost('claim_voucher', {
       session_id: sessionId,
@@ -187,8 +191,14 @@ class BackendClient {
     });
   }
 
-  resolvePrize(sessionId) {
-    return this.requestPost('resolve_prize', { session_id: sessionId });
+  resolvePrize(sessionId, dropMeta = {}) {
+    return this.requestPost('resolve_prize', {
+      session_id: sessionId,
+      hit_target: dropMeta.hit_target !== undefined ? Boolean(dropMeta.hit_target) : true,
+      target_prize_id: dropMeta.target_prize_id || '',
+      drop_nx: dropMeta.drop_nx,
+      drop_ny: dropMeta.drop_ny,
+    });
   }
 
   exitSession(sessionId, voucherCode = '') {
